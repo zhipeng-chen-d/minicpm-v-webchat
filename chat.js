@@ -35,7 +35,7 @@ let abortCtrl = null;
 
 let imageData = null;   // ArrayBuffer
 let imageURL = null;    // object URL 用于缩略图
-let history = [];       // [{role, content}]
+let chatHistory = [];   // [{role, content}]（注意别叫 history：会遮蔽 window.history）
 let logLines = [];
 
 const settings = {
@@ -77,7 +77,7 @@ async function ensureIsolated() {
   if (crossOriginIsolated) {
     if (url.searchParams.has('coi')) {
       url.searchParams.delete('coi');
-      history.replaceState(null, '', url);
+      window.history.replaceState(null, '', url);
     }
     return true;
   }
@@ -387,7 +387,7 @@ async function send() {
   const out = addMessage('ai', '');
   out.span.classList.add('caret');
 
-  const messages = [...history, {
+  const messages = [...chatHistory, {
     role: 'user',
     content: imgData
       ? [{ type: 'image', data: imgData.slice(0) }, { type: 'text', text: userText }]
@@ -440,9 +440,9 @@ async function send() {
     ].filter(Boolean).join(' · ');
     out.bubble.append(meta);
 
-    history.push({ role: 'user', content: imgData ? `${userText}（附图）` : userText });
-    history.push({ role: 'assistant', content: answer });
-    if (history.length > 8) history = history.slice(history.length - 8);
+    chatHistory.push({ role: 'user', content: imgData ? `${userText}（附图）` : userText });
+    chatHistory.push({ role: 'assistant', content: answer });
+    if (chatHistory.length > 8) chatHistory = chatHistory.slice(chatHistory.length - 8);
 
     setStatus('ready', backend === 'gpu' ? '就绪 · GPU' : '就绪 · CPU');
   } catch (e) {
@@ -451,9 +451,9 @@ async function send() {
     if (aborted) {
       out.span.textContent = answer ? `${answer}\n\n（已停止）` : '已停止。';
       if (answer) {
-        history.push({ role: 'user', content: imgData ? `${userText}（附图）` : userText });
-        history.push({ role: 'assistant', content: answer });
-        if (history.length > 8) history = history.slice(history.length - 8);
+        chatHistory.push({ role: 'user', content: imgData ? `${userText}（附图）` : userText });
+        chatHistory.push({ role: 'assistant', content: answer });
+        if (chatHistory.length > 8) chatHistory = chatHistory.slice(chatHistory.length - 8);
       }
       setStatus(ready ? 'ready' : 'idle', ready ? (backend === 'gpu' ? '就绪 · GPU' : '就绪 · CPU') : '未加载');
     } else {
@@ -573,6 +573,6 @@ $('btn-clear-cache').addEventListener('click', async () => {
     // 隔离已生效，把刷新用的计数参数从地址栏清掉
     const u = new URL(location.href);
     u.searchParams.delete('coi');
-    history.replaceState(null, '', u);
+    window.history.replaceState(null, '', u);
   }
 })();
