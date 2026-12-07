@@ -105,22 +105,28 @@ async function ensureIsolated() {
 }
 
 // ---------- 模型来源 ----------
+// 探测结果缓存一次：启动时和点击「开始使用」时都会问，没必要重复请求。
+// 静态托管上没有 /__models（仓库里放了一个 `[]` 占位文件，避免 404 噪音）。
+let localModelsCache;
 async function localModels() {
+  if (localModelsCache !== undefined) return localModelsCache;
   try {
     const res = await fetch('./__models', { cache: 'no-store' });
-    if (!res.ok) return null;
+    if (!res.ok) return (localModelsCache = null);
     const list = await res.json();
-    const main = list.find(f => f.name === MODEL_FILE) || list.find(f => /Q4_K_M/.test(f.name));
-    if (!main) return null;
+    const main = Array.isArray(list)
+      ? list.find(f => f.name === MODEL_FILE) || list.find(f => /Q4_K_M/.test(f.name))
+      : null;
+    if (!main) return (localModelsCache = null);
     const proj = list.find(f => f.name === MMPROJ_FILE) || list.find(f => /mmproj/.test(f.name));
-    return {
+    return (localModelsCache = {
       url: new URL(main.url, location.href).href,
       mmprojUrl: proj ? new URL(proj.url, location.href).href : undefined,
       local: true,
       totalBytes: main.bytes + (proj?.bytes || 0),
-    };
+    });
   } catch {
-    return null;
+    return (localModelsCache = null);
   }
 }
 

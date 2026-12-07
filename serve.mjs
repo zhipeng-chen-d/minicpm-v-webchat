@@ -11,6 +11,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -34,6 +35,13 @@ const MIME = {
   '.gguf': 'application/octet-stream',
   '.ico': 'image/x-icon',
 };
+
+// 值得压缩的文本类型（wasm / 图片 / gguf 已经是二进制或已压缩）
+const COMPRESSIBLE = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg', '.txt']);
+
+function acceptsGzip(req) {
+  return /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''));
+}
 
 function baseHeaders(extra = {}) {
   return {
@@ -107,8 +115,21 @@ function serveFile(req, res, absPath) {
   }
 
   headers['Content-Length'] = String(stat.size);
+  if (req.method === 'HEAD') { res.writeHead(200, headers); res.end(); return; }
+
+  // 文本资源走 gzip：GitHub Pages 等静态托管会自动压缩，本地服务不压的话
+  // 首屏要多传 200 KB 以上（wllama.js 未压缩就 266 KB），FCP/LCP 明显变慢。
+  // Range 请求（模型权重）不压，否则字节偏移会错。
+  if (COMPRESSIBLE.has(ext) && stat.size >= 1024 && acceptsGzip(req)) {
+    delete headers['Content-Length'];
+    headers['Content-Encoding'] = 'gzip';
+    headers['Vary'] = 'Accept-Encoding';
+    res.writeHead(200, headers);
+    fs.createReadStream(absPath).pipe(zlib.createGzip()).pipe(res);
+    return;
+  }
+
   res.writeHead(200, headers);
-  if (req.method === 'HEAD') { res.end(); return; }
   fs.createReadStream(absPath).pipe(res);
 }
 
