@@ -569,5 +569,10 @@ $('btn-clear-cache').addEventListener('click', async () => {
   if (!crossOriginIsolated) {
     $('gate-hint').textContent = '正在启用跨源隔离，页面会自动刷新一次…';
     await ensureIsolated();
+  } else if (new URL(location.href).searchParams.has('coi')) {
+    // 隔离已生效，把刷新用的计数参数从地址栏清掉
+    const u = new URL(location.href);
+    u.searchParams.delete('coi');
+    history.replaceState(null, '', u);
   }
 })();
