@@ -86,6 +86,16 @@ async function ensureIsolated() {
   if (n >= 3) return false;
   try {
     await navigator.serviceWorker.register(asset('./coi-sw.js'));
+    // 等 SW 真正激活并接管当前页面再跳转，否则新页面仍由网络直接返回、
+    // 拿不到 COOP/COEP，白白多刷一次。controllerchange 可能已经发生过，
+    // 所以检查 controller 后再等，最多 1.5 s 兜底。
+    await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) {
+      await new Promise(resolve => {
+        navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true });
+        setTimeout(resolve, 1500);
+      });
+    }
   } catch {
     return false;
   }
