@@ -3,7 +3,10 @@
 在浏览器里直接跑一个**能看图对话**的多模态小模型。没有后端、没有 API Key、照片不出本机。
 
 - **模型**：`MiniCPM-V 4.7 1B`（Q4_K_M ≈ 641 MB）+ `mmproj-model-f16`（≈ 1059 MB）
-- **引擎**：`wllama 3.13.0`（llama.cpp 的 WebAssembly 版，含 `mtmd`，原生支持 `minicpmv4_7` + `qwen35`）
+- **引擎**：两套可选，界面里「设置 → 推理引擎」切换
+  - `omni`（默认）：`@wllama/wllama` 的 llama.cpp-omni 构建，自带 Gated Delta Net 融合、
+    WebGPU 视觉算子（CONV_2D_DW / GROUP_NORM / bf16 matmul）等改动
+  - `wllama 3.13`：上游 wllama 3.13.0 的构建，用于对照
 - **浏览器**：Chrome / Edge（WebGPU，最快）、Safari（自动切 Asyncify 兼容模式）、Firefox
 
 ## 直接体验
@@ -37,16 +40,31 @@ node serve.mjs
 
 ## 实测性能
 
-同一张 300×241 的图片、同一台机器（NVIDIA Blackwell）：
+同一台机器（NVIDIA Blackwell），同一张 448×448 的图，Chrome + WebGPU，着色器已经暖过
+（第一次会付 WGSL 编译时间，首字大约多 1.5 s）：
 
-| 指标 | CPU 单线程 | WebGPU |
-|---|---|---|
-| 图片描述首字延迟 | 239.8 s | **0.74 s** |
-| 生成速度 | 4.7 tok/s | **约 60 tok/s** |
-| 一次完整看图回答 | 266.6 s | **1.7 s** |
-| 模型加载 | — | 13 s（缓存命中） |
+| 指标 | omni | wllama 3.13 | CPU 单线程 |
+|---|---|---|---|
+| 看图首字延迟 | 2.03 s（其中图像编码 0.53 s） | **0.73 s** | 239.8 s |
+| 一次完整看图回答 | 2.1 s | **0.8 s** | 266.6 s |
+| ~400 token 文字预填充首字 | 6.51 s | **2.28 s** | — |
 
-图像编码（448×448，27 层 ViT）在 GPU 上约 8.5 s → 0.01 s。
+两套引擎都能出正确结果，差距在 WebGPU 算子的成熟度：omni 的 bf16 matmul 目前走标量
+装载（`VEC_SIZE=1`），CLIP 编码比 3.13 慢一截；预填充也比 3.13 慢约 3 倍。也就是说，
+omni 现在是「跑通且正确」，还不是「最快」。
+
+## 引擎切换
+
+`engine.js` 决定加载哪份 wasm：
+
+```bash
+node serve.mjs
+# http://localhost:8787/                      默认 omni
+# http://localhost:8787/?engine=upstream      换成 wllama 3.13
+# http://localhost:8787/?engine=omni&threads=8  顺便指定线程数
+```
+
+设置面板里的「推理引擎」会写进 `localStorage`，点「应用并重新加载」生效。
 
 ## 文件结构
 
@@ -57,7 +75,9 @@ chat.css        样式
 coi-sw.js       Service Worker：给静态托管注入 COOP/COEP
 lab.html        原来的性能实验台（保留，可调 n_batch / Flash Attention 等）
 app.js          lab.html 的逻辑
+engine.js       选择引擎（omni / upstream）与 wasm 路径
 vendor/         wllama 3.13.0 的 wasm 与 compat 构建
+vendor-omni/    llama.cpp-omni 构建的 wasm 与 compat 构建
 serve.mjs       本地服务：Range + COOP/COEP + /models 挂载
 tools/gguf-inspect.mjs   读 GGUF 头，检查版本/张量兼容性
 ```

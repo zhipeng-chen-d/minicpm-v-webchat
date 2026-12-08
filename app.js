@@ -1,4 +1,4 @@
-import { Wllama } from './vendor/wllama.js';
+import { Wllama, ENGINE_LABEL, wasmUrl, compatResources } from './engine.js';
 import { remoteSource, localSource, acquireRemote, safeSourceLabel, redactURLs } from './sources.js';
 const asset = path => new URL(path, import.meta.url).href;
 const SERVER_MODELS_AVAILABLE = false; // Build sets false: weights are never published.
@@ -150,10 +150,11 @@ $('load').onclick = () => withBusy(async () => {
     }
     if ($('flash').value !== 'auto') options.flash_attn = $('flash').value === 'on';
     loadStats = { totalMs: null, acquireMs: null, initializeMs: null };
-    model = new Wllama({ default: asset('./vendor/wllama.wasm') }, {
+    model = new Wllama({ default: wasmUrl }, {
       logger: { log, debug: log, warn: log, error: log },
     });
-    model.setCompat({ wasm: asset('./vendor/compat.wasm'), worker: asset('./vendor/compat.js') });
+    model.setCompat(compatResources);
+    log(`engine: ${ENGINE_LABEL}`);
     const acquireStart = time();
     let cachedModel, sourceSummary, requiresVision;
     const kind = $('source-kind').value;

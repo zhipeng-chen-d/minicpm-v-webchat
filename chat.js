@@ -2,7 +2,13 @@
 //
 // 设计原则：不动任何服务端。模型从 CDN（魔搭 / HF 镜像）下载后由 wllama 缓存在
 // 浏览器的 OPFS 里；本地开发时，如果同目录有 /models/*.gguf，就直接用本地文件。
-import { Wllama } from './vendor/wllama.js';
+import {
+  Wllama,
+  ENGINE,
+  ENGINE_LABEL,
+  wasmUrl,
+  compatResources,
+} from './engine.js';
 
 const asset = p => new URL(p, import.meta.url).href;
 const $ = id => document.getElementById(id);
@@ -41,6 +47,7 @@ let logLines = [];
 const settings = {
   source: localStorage.getItem('wllama.source') || 'modelscope',
   backend: localStorage.getItem('wllama.backend') || 'auto',
+  engine: ENGINE,
   ctx: Number(localStorage.getItem('wllama.ctx') || 4096),
   imageSize: Number(localStorage.getItem('wllama.imageSize') || 448),
   maxTokens: Number(localStorage.getItem('wllama.maxTokens') || 512),
@@ -223,11 +230,12 @@ async function start() {
 
 async function loadModel(src, wantGpu) {
   $('gate-hint').textContent = '准备推理引擎…';
+  log('推理引擎', ENGINE_LABEL);
   model = new Wllama(
-    { default: asset('./vendor/wllama.wasm') },
+    { default: wasmUrl },
     { logger: { log, debug: log, warn: log, error: log } }
   );
-  model.setCompat({ wasm: asset('./vendor/compat.wasm'), worker: asset('./vendor/compat.js') });
+  model.setCompat(compatResources);
 
   // 已缓存？
   let cached = null;
@@ -251,9 +259,16 @@ async function loadModel(src, wantGpu) {
   }
 
   async function attempt(gpu) {
+    // GPU 时也会有一两个算子留在 CPU 上，线程数给够；纯 CPU 更要给够。
+    // 以前固定 1 线程，CPU 兜底时慢到不可用。
+    const threads = Math.max(
+      1,
+      Number(new URLSearchParams(location.search).get('threads')) ||
+        Math.floor((navigator.hardwareConcurrency || 4) / 2)
+    );
     const options = {
       n_ctx: settings.ctx,
-      n_threads: 1,
+      n_threads: threads,
       n_batch: 2048,
       n_ubatch: 512,
       n_gpu_layers: gpu ? 99999 : 0,
@@ -287,7 +302,7 @@ async function loadModel(src, wantGpu) {
   $('progress').hidden = true;
   $('gate').remove();
   setStatus('ready', backend === 'gpu' ? '就绪 · GPU' : '就绪 · CPU');
-  $('backend-note').textContent = backend === 'gpu' ? '后端：WebGPU' : '后端：CPU';
+  $('backend-note').textContent = `后端：${backend === 'gpu' ? 'WebGPU' : 'CPU'} · ${ENGINE_LABEL}`;
   $('btn-start')?.remove();
   setBusy(false);
   $('input').focus();
@@ -512,6 +527,7 @@ $('input').addEventListener('keydown', e => {
 $('btn-settings').addEventListener('click', () => {
   $('sel-source').value = settings.source;
   $('sel-backend').value = settings.backend;
+  $('sel-engine').value = settings.engine;
   $('num-ctx').value = settings.ctx;
   $('sel-imgsize').value = String(settings.imageSize);
   $('num-maxtok').value = settings.maxTokens;
@@ -524,13 +540,15 @@ $('sheet').addEventListener('click', e => { if (e.target === $('sheet')) $('shee
 $('btn-apply').addEventListener('click', async () => {
   settings.source = $('sel-source').value;
   settings.backend = $('sel-backend').value;
+  settings.engine = $('sel-engine').value;
   settings.ctx = Number($('num-ctx').value) || 4096;
   settings.imageSize = Number($('sel-imgsize').value);
   settings.maxTokens = Number($('num-maxtok').value) || 512;
-  for (const k of ['source', 'backend', 'ctx', 'imageSize', 'maxTokens']) {
+  for (const k of ['source', 'backend', 'engine', 'ctx', 'imageSize', 'maxTokens']) {
     localStorage.setItem(`wllama.${k}`, String(settings[k]));
   }
   $('sheet').classList.remove('open');
+  // 引擎切换要重新 import 另一份 wasm，直接刷新最省事
   location.reload();
 });
 
@@ -557,7 +575,7 @@ $('btn-clear-cache').addEventListener('click', async () => {
   // 已下载模型的缓存体积
   try {
     const mgr = new Wllama(
-      { default: asset('./vendor/wllama.wasm') },
+      { default: wasmUrl },
       { logger: { log: () => {}, debug: () => {}, warn: () => {}, error: () => {} } }
     );
     const list = await mgr.modelManager.getModels();
