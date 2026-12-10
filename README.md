@@ -53,6 +53,10 @@ node serve.mjs
 装载（`VEC_SIZE=1`），CLIP 编码比 3.13 慢一截；预填充也比 3.13 慢约 3 倍。也就是说，
 omni 现在是「跑通且正确」，还不是「最快」。
 
+上表是最初的基线。之后 omni 侧陆续合入了几轮 WebGPU 优化（ViT 切片编码、bind group
+跨 token 复用、tiled flash_attn 的 f16 packed dot），本节数字尚未按新构建重测；
+仓库里 `vendor-omni/` 实际对应的 commit 见 `vendor-omni/manifest.json`。
+
 ## 引擎切换
 
 `engine.js` 决定加载哪份 wasm：
@@ -80,7 +84,7 @@ lab.html        性能实验台（保留，可调 n_batch / Flash Attention 等�
 app.js          lab.html 的逻辑
 engine.js       选择引擎（omni / upstream）与 wasm 路径
 vendor/         wllama 3.13.0 的 wasm 与 compat 构建
-vendor-omni/    llama.cpp-omni 构建的 wasm 与 compat 构建
+vendor-omni/    llama.cpp-omni 构建的 wasm 与 compat 构建（manifest.json 记录对应 commit）
 serve.mjs       本地服务：Range + COOP/COEP + /models 挂载
 tools/gguf-inspect.mjs   读 GGUF 头，检查版本/张量兼容性
 ```

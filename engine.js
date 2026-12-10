@@ -9,6 +9,10 @@
 const asset = (p) => new URL(p, import.meta.url).href;
 const params = new URLSearchParams(location.search);
 
+// 换 wasm 构建时必须跟着加一，否则浏览器/CDN 会拿旧的那份（路径没变就等于没换）
+const BUILD = 'f16dot';
+const versioned = (p) => `${asset(p)}?b=${BUILD}`;
+
 const stored = localStorage.getItem('wllama.engine');
 export const ENGINE =
   params.get('engine') ?? (stored === 'upstream' ? 'upstream' : 'omni');
@@ -33,10 +37,10 @@ const VENDORS = {
 const vendor = VENDORS[ENGINE];
 
 export const ENGINE_LABEL = vendor.label;
-export const wasmUrl = asset(vendor.wasm);
+export const wasmUrl = versioned(vendor.wasm);
 export const compatResources = {
-  wasm: asset(vendor.compatWasm),
-  worker: asset(vendor.compatWorker),
+  wasm: versioned(vendor.compatWasm),
+  worker: versioned(vendor.compatWorker),
 };
 
 const mod = await import(vendor.module);
