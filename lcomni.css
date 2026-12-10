@@ -251,6 +251,9 @@ svg.i{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-widt
 .dl{margin:12px 0 2px}
 .dl-bar{height:6px;border-radius:3px;background:var(--line);overflow:hidden}
 .dl-bar i{display:block;height:100%;border-radius:3px;background:var(--jade-wave);transition:width .3s linear}
+/* 服务器没给 content-length 时 total 是 0，用不确定动画代替卡在 0% */
+.dl-bar.indeterminate i{width:38%!important;animation:indet 1.15s var(--ease) infinite}
+@keyframes indet{from{transform:translateX(-110%)}to{transform:translateX(300%)}}
 .dl small{display:block;margin-top:6px;font-size:13px;color:var(--ink-2)}
 
 /* ---------- Toast ---------- */

@@ -370,6 +370,8 @@ function renderBanner() {
   b.hidden = !html;
   b.className = `banner${bad ? ' bad' : ''}`;
   b.innerHTML = html;
+  // banner 被重建过，正在下载的话把最近一次的进度补回去
+  if (loading && lastProgress) paintProgress(lastProgress.loaded, lastProgress.total);
 }
 
 // ---------- 图片 ----------
@@ -482,15 +484,34 @@ async function detectGpu() {
 }
 
 // ---------- 加载 ----------
-function progressUI(loaded, total, onGate) {
-  const pct = total > 0 ? Math.min(100, (loaded / total) * 100) : 0;
-  const bar = onGate ? $('#obBar') : $('#bannerBar');
-  const txt = onGate ? $('#obDlText') : $('#bannerText');
+// 进度要同时喂给首屏和 banner：从 banner 点「加载模型」时首屏是关着的，
+// 只写首屏那个进度条就等于什么也没动。
+// total 来自一次 HEAD 拿 content-length，镜像或 CORS 不给的时候是 0，
+// 这时不能算成 0%，得走不确定进度。
+let lastProgress = null;
+
+function paintProgress(loaded, total) {
+  const known = total > 0;
+  const pct = known ? Math.min(100, (loaded / total) * 100) : 0;
   const mb = n => (n / 1e6).toFixed(0);
-  if (bar) bar.style.width = `${pct.toFixed(1)}%`;
-  if (txt) txt.textContent = total > 0
-    ? `正在下载 ${mb(loaded)} / ${mb(total)} MB（只需一次，之后走缓存）`
-    : `正在下载 ${mb(loaded)} MB…`;
+  for (const [barId, txtId] of [['obBar', 'obDlText'], ['bannerBar', 'bannerText']]) {
+    const bar = document.getElementById(barId);
+    const txt = document.getElementById(txtId);
+    if (bar) {
+      bar.parentElement.classList.toggle('indeterminate', !known);
+      bar.style.width = known ? `${pct.toFixed(1)}%` : '';
+    }
+    if (txt) {
+      txt.textContent = known
+        ? `正在下载 ${mb(loaded)} / ${mb(total)} MB（${pct.toFixed(0)}%，只需一次）`
+        : `正在下载 ${mb(loaded)} MB…`;
+    }
+  }
+}
+
+function progressUI(loaded, total) {
+  lastProgress = { loaded, total };
+  paintProgress(loaded, total);
 }
 
 async function start() {
@@ -555,9 +576,10 @@ async function loadModel(src, wantGpu) {
     $('#obHint').textContent = '正在下载模型（只需一次）…';
     entry = await model.modelManager.downloadModel(
       { url: src.url, mmprojUrl: src.mmprojUrl },
-      { progressCallback: ({ loaded, total }) => progressUI(loaded, total, true) }
+      { progressCallback: ({ loaded, total }) => progressUI(loaded, total) }
     );
     $('#obDl').hidden = true;
+    lastProgress = null;
   } else {
     log('使用已缓存模型', `${(cached.size / 1e6).toFixed(0)} MB`);
     $('#obHint').textContent = '已找到本地缓存，直接加载…';
@@ -749,14 +771,19 @@ function regen(id) {
   toast('已回到上一条问题，回车重发');
 }
 
-// ---------- Toast ----------let toastTimer = null;
+// ---------- Toast ----------
+let toastTimer = null;
 function toast(msg, actionText, action) {
   const el = $('#toast');
   el.innerHTML = `<span>${esc(msg)}</span>${actionText ? `<button type="button" data-action="toast-act">${esc(actionText)}</button>` : ''}`;
   el.hidden = false;
   el._action = action;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 4200);
+  toastTimer = setTimeout(hideToast, 4200);
+}
+function hideToast() {
+  clearTimeout(toastTimer);
+  $('#toast').hidden = true;
 }
 
 // ---------- 设置 ----------
@@ -959,7 +986,7 @@ document.addEventListener('click', e => {
     case 'set-tab': settingsTab = btn.dataset.tab; renderSettings(); syncSettingsControls(); loadCacheInfo(); break;
     case 'apply-settings': applySettings(); break;
     case 'clear-cache': clearCache(); break;
-    case 'toast-act': $('#toast')._action?.(); $('#toast').hidden = true; break;
+    case 'toast-act': $('#toast')._action?.(); hideToast(); break;
   }
 });
 
@@ -990,6 +1017,9 @@ $('#prompt').addEventListener('keydown', e => {
 });
 
 $('#search').addEventListener('input', renderNav);
+
+// 轻提示点一下就收，不用等它自己走
+$('#toast').addEventListener('click', e => { if (!e.target.closest('button')) hideToast(); });
 
 $('#headTitle').addEventListener('click', () => {
   const c = cur();
