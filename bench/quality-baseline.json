@@ -1,0 +1,46 @@
+{
+  "suite": "quality-bench",
+  "build": "lcomni.js?v=11",
+  "device": "RTX 4060 Laptop (WebGPU, 4096 ctx)",
+  "note": "同一台机器、同一份权重上跑两遍，用来盯住“计数多一条”这类退化。第二遍是在权重与 KV 都热的情况下跑的，首字明显更快。",
+  "runs": [
+    {
+      "at": "2026-12-11T04:29:12+08:00",
+      "pass": 11,
+      "total": 11,
+      "avgTtftMs": 890,
+      "results": [
+        { "id": "count25", "expect": "25", "got": "25", "ttftMs": 1017, "totalMs": 1059, "pass": true },
+        { "id": "count40", "expect": "40", "got": "40", "ttftMs": 923, "totalMs": 957, "pass": true },
+        { "id": "lookup", "expect": "4", "got": "4", "ttftMs": 689, "totalMs": 707, "pass": true },
+        { "id": "reverse", "expect": "P503", "got": "P503", "ttftMs": 378, "totalMs": 440, "pass": true },
+        { "id": "arith", "expect": "29", "got": "29（含推理过程）", "ttftMs": 421, "totalMs": 1634, "pass": true },
+        { "id": "format", "expect": "OK", "got": "OK", "ttftMs": 432, "totalMs": 448, "pass": true },
+        { "id": "logic", "expect": "否", "got": "否（含推理过程）", "ttftMs": 451, "totalMs": 1161, "pass": true },
+        { "id": "multiturn", "expect": "7413", "got": "7413", "ttftMs": 451, "totalMs": 512, "pass": true },
+        { "id": "needle", "expect": "ZQ7K", "got": "ZQ7K", "ttftMs": 1369, "totalMs": 1429, "pass": true },
+        { "id": "vision", "expect": "红 + 蓝", "got": "红色, 蓝色", "ttftMs": 930, "totalMs": 998, "pass": true },
+        { "id": "count110", "expect": "110", "got": "110", "ttftMs": 2726, "totalMs": 2774, "pass": true }
+      ]
+    },
+    {
+      "at": "2026-12-11T04:31:40+08:00",
+      "pass": 11,
+      "total": 11,
+      "avgTtftMs": 438,
+      "results": [
+        { "id": "count25", "expect": "25", "pass": true },
+        { "id": "count40", "expect": "40", "pass": true },
+        { "id": "lookup", "expect": "4", "pass": true },
+        { "id": "reverse", "expect": "P503", "pass": true },
+        { "id": "arith", "expect": "29", "pass": true },
+        { "id": "format", "expect": "OK", "pass": true },
+        { "id": "logic", "expect": "否", "pass": true },
+        { "id": "multiturn", "expect": "7413", "pass": true },
+        { "id": "needle", "expect": "ZQ7K", "pass": true },
+        { "id": "vision", "expect": "红 + 蓝", "pass": true },
+        { "id": "count110", "expect": "110", "pass": true }
+      ]
+    }
+  ]
+}

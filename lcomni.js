@@ -85,6 +85,9 @@ window.__omni = {
     return { ready, backend, tightMem, gpuLockHeld, gpuBusyHint, lastProbeMs };
   },
   probe: () => (ready && model ? probeTtft() : Promise.reject(new Error('模型还没加载'))),
+  // 复检不方便等真出现显存压力，留两个钩子手动验：先 setTight(true) 再 recheck()
+  setTight: (v) => { tightMem = !!v; setIdleStatus(); return tightMem; },
+  recheck: () => recheckMemory(),
   locks: () => navigator.locks?.query?.(),
 };
 
@@ -530,6 +533,13 @@ async function detectGpu() {
   }
 }
 
+// 空闲状态灯只有一处真源：显存偏紧时要带标记，否则每次发完请求都会把自检结果冲掉。
+function setIdleStatus() {
+  if (!ready) { setStatus('idle', '未加载'); return; }
+  if (backend !== 'gpu') { setStatus('ready', '就绪 · CPU'); return; }
+  setStatus(tightMem ? 'warn' : 'ready', tightMem ? '就绪 · GPU（显存偏紧）' : '就绪 · GPU');
+}
+
 // ---------- 跨标签页显存互斥 ----------
 // 同一块显卡上再塞第二份模型（或者另一个开着大 batch 的页面），总量一过线，
 // 驱动就把权重降级到慢速内存：纯文字首字从 1 s 变成 8 s。所以同一时间只让
@@ -599,6 +609,45 @@ function watchGpuLock() {
 }
 
 window.addEventListener('pagehide', releaseGpuLock);
+
+// ---------- 请求侧复检 ----------
+// 加载之后显存才被别人占走的情况，浏览器不会通知我们，只能从推理速度反推：
+// 短提示词本该 1 s 内出字，明显超时就补做一次自检，把状态灯改过来并提示。
+// 长提示词天然要几秒，不参与判断（3554 字约 3.7 s）。
+const RECHECK_TTFT_MS = Number(urlParam('recheckms')) || 2500;
+const RECHECK_SHORT_CHARS = 800;
+const RECHECK_MIN_GAP_MS = 60000;
+let lastRecheckAt = 0;
+
+function maybeRecheck(ttft, chars) {
+  if (!ready || backend !== 'gpu' || urlParam('guard') === '0') return;
+  if (!ttft || chars > RECHECK_SHORT_CHARS || ttft < RECHECK_TTFT_MS) return;
+  const now = Date.now();
+  if (now - lastRecheckAt < RECHECK_MIN_GAP_MS) return;
+  lastRecheckAt = now;
+  recheckMemory();
+}
+
+async function recheckMemory() {
+  if (busy || !ready || !model) return;
+  try {
+    const wasTight = tightMem;
+    const ms = await probeTtft();
+    const tight = ms > GUARD_MS;
+    tightMem = tight;
+    setIdleStatus();
+    if (tight && !wasTight) {
+      toast('显存变紧了：可能有别的页面或程序在占显卡，关掉会明显更快');
+      log('复检：显存偏紧', `${(ms / 1000).toFixed(2)} s`);
+    } else if (wasTight) {
+      log('复检：已恢复正常', `${(ms / 1000).toFixed(2)} s`);
+    } else {
+      log('复检', `${(ms / 1000).toFixed(2)} s`);
+    }
+  } catch (e) {
+    log('复检失败', String(e.message || e));
+  }
+}
 
 // ---------- 加载 ----------
 // 进度要同时喂给首屏和 banner：从 banner 点「加载模型」时首屏是关着的，
@@ -810,7 +859,7 @@ async function loadModel(src, wantGpu) {
   loading = false;
   gpuBusyHint = false;
   clearInterval(gpuBusyPoll);
-  setStatus(tightMem ? 'warn' : 'ready', backend === 'gpu' ? (tightMem ? '就绪 · GPU（显存偏紧）' : '就绪 · GPU') : '就绪 · CPU');
+  setIdleStatus();
   renderBanner();
   syncComposer();
   $('#prompt').focus();
@@ -885,6 +934,7 @@ async function send() {
   abortCtrl = new AbortController();
   const started = performance.now();
   let firstAt = null;
+  let reqTtft = null;
   let answer = '';
   let lastPaint = 0;
 
@@ -924,18 +974,19 @@ async function send() {
     out.streaming = false;
     const totalMs = performance.now() - started;
     const ttft = firstAt ? firstAt - started : null;
+    reqTtft = ttft;
     out.stat = [ttft ? `首字 ${(ttft / 1000).toFixed(2)} s` : null, `总 ${(totalMs / 1000).toFixed(1)} s`].filter(Boolean).join(' · ');
     out.at = Date.now();
 
     pushHistory(c, userText, answer, !!imgData);
-    setStatus('ready', backend === 'gpu' ? '就绪 · GPU' : '就绪 · CPU');
+    setIdleStatus();
   } catch (e) {
     out.streaming = false;
     const aborted = abortCtrl?.signal.aborted;
     if (aborted) {
       out.text = answer ? `${answer}\n\n（已停止）` : '已停止。';
       if (answer) pushHistory(c, userText, answer, !!imgData);
-      setStatus(ready ? 'ready' : 'idle', ready ? (backend === 'gpu' ? '就绪 · GPU' : '就绪 · CPU') : '未加载');
+      setIdleStatus();
     } else {
       out.error = true;
       out.text = `出错了：${e.message || e}`;
@@ -949,6 +1000,8 @@ async function send() {
     renderAll();
     scrollToEnd();
     $('#prompt').focus();
+    // 出字明显偏慢时补一次自检（不阻塞本次渲染）
+    if (reqTtft) setTimeout(() => maybeRecheck(reqTtft, userText.length), 300);
   }
 }
 
@@ -1346,3 +1399,14 @@ document.addEventListener('keydown', e => {
 
   $('#prompt').focus();
 })();
+
+// 质量回归集：只有 ?bench=quality 时才动态加载，正常使用完全不引入这份代码
+window.__omniBuild = (() => {
+  const s = [...document.querySelectorAll('script[src*="lcomni.js"]')].pop();
+  return s ? (s.src.split('?')[1] || null) : null;
+})();
+if (urlParam('bench') === 'quality') {
+  import('./quality-bench.js')
+    .then((m) => m.setup({ getModel: () => model, isReady: () => ready, settings, log }))
+    .catch((e) => log('回归集加载失败', String(e.message || e)));
+}
