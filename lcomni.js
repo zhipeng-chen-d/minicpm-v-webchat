@@ -1,0 +1,1068 @@
+// 看图对话 · LComni 皮肤 + 真实引擎
+//
+// 界面取自 lhtool/lcomni-ui 的设计语言（纸与器、双轨波形、青瓷/墨/朱砂），
+// 推理走 ./engine.js 里的 wllama（omni 或 upstream），和 chat.js 是同一套 API。
+//
+// 设计原则：不动服务端。模型从魔搭 / HF 镜像下载后由 wllama 缓存在 OPFS；
+// 本地开发时如果同目录有 /models/*.gguf，就直接用本地文件。
+import { Wllama, ENGINE, ENGINE_LABEL, wasmUrl, compatResources } from './engine.js';
+
+const asset = p => new URL(p, import.meta.url).href;
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const icon = (id, cls = 'i') => `<svg class="${cls}" aria-hidden="true"><use href="#i-${id}"/></svg>`;
+const uid = (() => { let n = 0; return p => `${p}${++n}`; })();
+
+// ---------- 模型清单 ----------
+const MODEL_FILE = 'MiniCPM-V-4_7-1B-Q4_K_M.gguf';
+const MMPROJ_FILE = 'mmproj-model-f16.gguf';
+const FIRST_LOAD_MB = 1630;
+const SOURCES = {
+  modelscope: {
+    label: '魔搭 ModelScope',
+    base: 'https://modelscope.cn/models/openbmb/MiniCPM-V-4.7-1B-gguf/resolve/master/',
+  },
+  hfmirror: {
+    label: 'HF 镜像',
+    base: 'https://hf-mirror.com/openbmb/MiniCPM-V-4.7-1B-gguf/resolve/main/',
+  },
+};
+
+// ---------- 主题 ----------
+const theme = {
+  get() {
+    let t = localStorage.getItem('minicpm.theme') || 'system';
+    if (t === 'system') t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    return t;
+  },
+  set(v) {
+    localStorage.setItem('minicpm.theme', v);
+    const t = v === 'system' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : v;
+    document.documentElement.dataset.theme = t;
+    $('#themeColor').content = t === 'dark' ? '#0F1412' : '#F1F3EE';
+    renderSettings();
+    syncSettingsControls();
+  },
+};
+
+// ---------- 设置 ----------
+const settings = {
+  source: localStorage.getItem('wllama.source') || 'modelscope',
+  backend: localStorage.getItem('wllama.backend') || 'auto',
+  ctx: Number(localStorage.getItem('wllama.ctx') || 4096),
+  imageSize: Number(localStorage.getItem('wllama.imageSize') || 448),
+  maxTokens: Number(localStorage.getItem('wllama.maxTokens') || 512),
+};
+const saveSettings = () => {
+  for (const k of ['source', 'backend', 'ctx', 'imageSize', 'maxTokens']) {
+    localStorage.setItem(`wllama.${k}`, String(settings[k]));
+  }
+};
+
+// ---------- 运行状态 ----------
+let model = null;
+let ready = false;
+let busy = false;
+let loading = false;
+let backend = 'cpu';
+let hasVision = false;
+let abortCtrl = null;
+
+let imageData = null;
+let imageURL = null;
+let imageName = '';
+const logLines = [];
+
+function log(...args) {
+  const line = args.map(a => (typeof a === 'string' ? a : safeJSON(a))).join(' ');
+  logLines.push(line);
+  if (logLines.length > 400) logLines.splice(0, logLines.length - 400);
+  const el = $('#log');
+  if (el) el.textContent = logLines.join('\n');
+}
+function safeJSON(v) { try { return JSON.stringify(v); } catch { return String(v); } }
+
+// ---------- 状态灯 ----------
+function setStatus(kind, text) {
+  const dot = $('#statusDot');
+  dot.className = `dot${kind === 'ready' ? ' ok' : kind === 'busy' ? ' busy' : kind === 'error' ? ' bad' : kind === 'warn' ? ' warn' : ''}`;
+  $('#statusText').textContent = text;
+  $('#status').className = `pill${kind === 'ready' ? ' ok' : kind === 'warn' ? ' warn' : kind === 'error' ? ' bad' : ''}`;
+  // 侧栏底部的模型状态跟着走
+  const s = $('#engState');
+  if (s) s.textContent = text;
+}
+
+// ---------- 对话 ----------
+let convs = [];
+let currentId = null;
+
+function loadConvs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem('minicpm.convs') || '[]');
+    if (Array.isArray(raw)) convs = raw.filter(c => c && c.id && Array.isArray(c.items));
+  } catch { convs = []; }
+  currentId = localStorage.getItem('minicpm.current') || null;
+  if (!convs.length) newConv({ silent: true });
+  if (!convs.find(c => c.id === currentId)) currentId = convs[0].id;
+}
+function persistConvs() {
+  try {
+    // object URL 只在本次会话里有效，持久化时只留文件名，免得下次打开是张破图
+    const slim = convs.slice(0, 40).map(c => ({
+      ...c,
+      items: c.items.map(it => (it.atts ? { ...it, atts: it.atts.map(a => ({ name: a.name })) } : it)),
+    }));
+    localStorage.setItem('minicpm.convs', JSON.stringify(slim));
+    localStorage.setItem('minicpm.current', currentId);
+  } catch { /* 配额满了就算了 */ }
+}
+const cur = () => convs.find(c => c.id === currentId) || convs[0];
+const isBlank = c => !c || c.items.length === 0;
+const closeDrawer = () => $('#app').classList.remove('nav-open');
+
+function newConv({ silent } = {}) {
+  const c = { id: uid('c'), title: '新对话', at: Date.now(), items: [], history: [] };
+  convs.unshift(c);
+  currentId = c.id;
+  if (!silent) { renderAll(); $('#prompt')?.focus(); }
+  persistConvs();
+  return c;
+}
+
+function deleteConv(id) {
+  const i = convs.findIndex(c => c.id === id);
+  if (i < 0) return;
+  convs.splice(i, 1);
+  if (!convs.length) newConv({ silent: true });
+  if (currentId === id) currentId = convs[0].id;
+  renderAll(); persistConvs();
+}
+
+// ---------- Markdown（够用就好，先转义再排） ----------
+function inline(s) {
+  return s
+    .replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`)
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[\s(])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+}
+function md(src) {
+  const text = esc(src).replace(/\r\n?/g, '\n');
+  const blocks = [];
+  // 代码块先摘出来
+  let rest = text.replace(/```([\w+-]*)\n([\s\S]*?)```/g, (_, lang, body) => {
+    const i = blocks.length;
+    blocks.push(`<div class="code"><div class="code-head"><span>${esc(lang || 'code')}</span><button type="button" data-action="copy-code" data-i="${i}">复制</button></div><pre><code>${body.replace(/\n$/, '')}</code></pre></div>`);
+    return `\u0000${i}\u0000`;
+  });
+
+  const out = [];
+  const lines = rest.split('\n');
+  let i = 0;
+  const listOpen = { ul: false, ol: false };
+  const closeLists = () => {
+    if (listOpen.ul) { out.push('</ul>'); listOpen.ul = false; }
+    if (listOpen.ol) { out.push('</ol>'); listOpen.ol = false; }
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const t = line.trim();
+
+    if (!t) { closeLists(); i++; continue; }
+
+    // 已经摘出去的代码块，独占一行，别再包一层 <p>
+    if (/^\u0000\d+\u0000$/.test(t)) { closeLists(); out.push(t); i++; continue; }
+
+    // 表格
+    if (/^\|.*\|$/.test(t) && /^\|[\s:|-]+\|$/.test((lines[i + 1] || '').trim())) {
+      closeLists();
+      const cells = r => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+      const head = cells(t);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && /^\|.*\|$/.test(lines[i].trim())) { rows.push(cells(lines[i].trim())); i++; }
+      out.push(`<table><thead><tr>${head.map(h => `<th>${inline(h)}</th>`).join('')}</tr></thead><tbody>${
+        rows.map(r => `<tr>${r.map(c => `<td>${inline(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`);
+      continue;
+    }
+
+    // 标题
+    const h = /^(#{1,4})\s+(.*)$/.exec(t);
+    if (h) {
+      closeLists();
+      out.push(`<h3>${inline(h[2])}</h3>`);
+      i++; continue;
+    }
+
+    // 有序 / 无序列表
+    const ol = /^(\d+)[.)]\s+(.*)$/.exec(t);
+    const ul = /^[-*+]\s+(.*)$/.exec(t);
+    if (ol || ul) {
+      if (ol) {
+        if (listOpen.ul) { out.push('</ul>'); listOpen.ul = false; }
+        if (!listOpen.ol) { out.push('<ol>'); listOpen.ol = true; }
+        out.push(`<li>${inline(ol[2])}</li>`);
+      } else {
+        if (listOpen.ol) { out.push('</ol>'); listOpen.ol = false; }
+        if (!listOpen.ul) { out.push('<ul>'); listOpen.ul = true; }
+        out.push(`<li>${inline(ul[1])}</li>`);
+      }
+      i++; continue;
+    }
+
+    closeLists();
+    // 段落：连续非空行合并
+    const para = [t];
+    i++;
+    while (i < lines.length) {
+      const n = lines[i].trim();
+      if (!n || /^(#{1,4}\s|[-*+]\s|\d+[.)]\s|\|)/.test(n)) break;
+      para.push(n); i++;
+    }
+    out.push(`<p>${para.map(inline).join('<br>')}</p>`);
+  }
+  closeLists();
+
+  return out.join('').replace(/\u0000(\d+)\u0000/g, (_, n) => blocks[Number(n)]);
+}
+
+// ---------- 渲染：侧栏 ----------
+function renderNav() {
+  const q = ($('#search').value || '').trim().toLowerCase();
+  const list = $('#taskList');
+  const groups = new Map();
+  for (const c of convs) {
+    if (q && !(c.title + ' ' + c.items.map(it => it.text || '').join(' ')).toLowerCase().includes(q)) continue;
+    const k = dayLabel(c.at);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(c);
+  }
+  if (!groups.size) {
+    list.innerHTML = q ? '<div class="nav-empty">没有匹配的对话</div>' : '<div class="nav-empty">还没有对话</div>';
+    return;
+  }
+  list.innerHTML = [...groups].map(([day, items]) => `<div class="nav-group">${esc(day)}</div>${
+    items.map(c => `<div class="task${c.id === currentId ? ' current' : ''}" data-id="${c.id}">
+      <button class="task-main" data-action="open-task" data-id="${c.id}">
+        <span class="task-title"><b>${esc(c.title)}</b></span>
+        <span class="task-meta">${esc(metaOf(c))}</span>
+      </button>
+      <button class="icon-btn task-more" data-action="del-task" data-id="${c.id}" aria-label="删除这条对话" title="删除">${icon('trash')}</button>
+    </div>`).join('')
+  }`).join('');
+}
+function metaOf(c) {
+  const last = [...c.items].reverse().find(it => it.type === 'ai') || c.items.at(-1);
+  const n = c.items.filter(it => it.type === 'user').length;
+  return `${n ? n + ' 轮' : '空'} · ${c.items.length ? timeLabel(last && last.at ? last.at : c.at) : timeLabel(c.at)}`;
+}
+function dayLabel(ts) {
+  const d = new Date(ts), now = new Date();
+  const same = (a, b) => a.toDateString() === b.toDateString();
+  if (same(d, now)) return '今天';
+  const y = new Date(now); y.setDate(y.getDate() - 1);
+  if (same(d, y)) return '昨天';
+  return `${d.getMonth() + 1} 月 ${d.getDate()} 日`;
+}
+function timeLabel(ts) {
+  const d = new Date(ts), now = new Date();
+  if (d.toDateString() === now.toDateString()) return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return dayLabel(ts);
+}
+
+// ---------- 渲染：标题栏 ----------
+function renderHead() {
+  const c = cur();
+  $('#headTitle').textContent = c.title || '新对话';
+}
+
+// ---------- 渲染：对话区 ----------
+const MARK = '<svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path class="a" d="M4 10.5V9M8 10.5V6M12 10.5V3.5M16 10.5V7.5M20 10.5V9.5"/><path class="b" d="M4 13.5V15M8 13.5V16.5M12 13.5V16M16 13.5V20.5M20 13.5V17"/></svg>';
+
+function heroHTML() {
+  const starters = [
+    { ic: 'camera', title: '看看这张图', sub: '上传一张，问它细节', prompt: '帮我看看这张图，说说你看到了什么' },
+    { ic: 'file', title: '读一份材料', sub: '提取要点和数字', prompt: '帮我提取这份材料的要点' },
+    { ic: 'wave', title: '随便聊聊', sub: '不用图片也行', prompt: '你好，先自我介绍一下' },
+  ];
+  return `<div class="hero">
+    ${MARK}
+    <h1>想一起做点什么？</h1>
+    <p>打字，或者把图片给它看。</p>
+    <p class="privacy">${icon('shield')}只在这台设备上处理，内容不会离开</p>
+  </div>
+  <div class="starters">${starters.map(s => `<button type="button" class="starter" data-action="use-prompt" data-prompt="${esc(s.prompt)}">${icon(s.ic)}<b>${esc(s.title)}</b><small>${esc(s.sub)}</small></button>`).join('')}</div>`;
+}
+
+function userHTML(it) {
+  const atts = it.atts?.length
+    ? `<div class="attach-row">${it.atts.map(a => `<div class="thumb">${a.url ? `<img src="${esc(a.url)}" alt="${esc(a.name)}">` : icon('camera')}</div>`).join('')}</div>`
+    : '';
+  return `<div class="msg-user">${atts}${it.text ? `<div class="bubble">${esc(it.text)}</div>` : ''}</div>`;
+}
+
+function aiHTML(it) {
+  const body = it.error
+    ? `<div class="content err-bubble"><p>${esc(it.text)}</p></div>`
+    : `<div class="content${it.streaming ? ' caret' : ''}" data-id="${it.id}">${md(it.text || '')}</div>`;
+  const stat = it.stat ? `<span class="msg-stat mono">${esc(it.stat)}</span>` : '';
+  const tools = it.streaming || it.error ? '' : `<div class="msg-tools">
+      <button class="icon-btn" data-action="copy-msg" data-id="${it.id}" aria-label="复制" title="复制">${icon('copy')}</button>
+      <button class="icon-btn" data-action="regen" data-id="${it.id}" aria-label="重新生成" title="重新生成">${icon('retry')}</button>
+      ${stat}
+    </div>`;
+  return `<article class="msg-ai" data-id="${it.id}">${body}${tools}</article>`;
+}
+
+function renderThread({ stick = false } = {}) {
+  const c = cur();
+  const blank = isBlank(c);
+  const t = $('#thread');
+  t.innerHTML = blank ? heroHTML() : c.items.map(it => (it.type === 'user' ? userHTML(it) : aiHTML(it))).join('');
+  $('#body').classList.toggle('empty', blank);
+  if (stick) scrollToEnd();
+  $('#head').classList.toggle('scrolled', $('#scroll').scrollTop > 4);
+}
+
+function scrollToEnd() { const s = $('#scroll'); s.scrollTop = s.scrollHeight; }
+
+function renderAll() {
+  renderNav();
+  renderHead();
+  renderThread();
+  syncComposer();
+  renderBanner();
+}
+
+// ---------- 渲染：输入区 ----------
+function syncComposer() {
+  const has = !!$('#prompt').value.trim() || !!imageData;
+  $('#composer').classList.toggle('has-input', has);
+  const send = $('#sendBtn');
+  send.disabled = busy ? false : (!has || !ready);
+  send.innerHTML = icon(busy ? 'stop' : 'up');
+  send.setAttribute('aria-label', busy ? '停止生成' : '发送');
+  send.title = busy ? '停止生成' : '发送';
+
+  const chips = $('#chips');
+  chips.hidden = !imageData;
+  if (imageData) {
+    chips.innerHTML = `<span class="att"><span class="thumb" style="${imageURL ? `background-image:url('${imageURL}')` : ''}">${imageURL ? '' : icon('camera')}</span><span class="nm">${esc(imageName || '图片')}</span><button type="button" data-action="drop-image" aria-label="移除图片">${icon('close')}</button></span>`;
+  }
+
+  const p = $('#prompt');
+  p.style.height = 'auto';
+  if (p.value) p.style.height = `${Math.min(p.scrollHeight, 220)}px`;
+}
+
+// ---------- 渲染：banner ----------
+function renderBanner() {
+  const b = $('#banner');
+  let html = '', bad = false;
+  if (loading) {
+    html = `${icon('download')}<span class="txt"><b>正在加载模型</b> <span id="bannerText">准备中…</span><div class="dl-bar"><i id="bannerBar" style="width:0%"></i></div></span>`;
+  } else if (!ready) {
+    bad = true;
+    html = `${icon('alert')}<span class="txt"><b>模型还没加载</b> <span>加载之后才能发送。你写的内容会留在这里。</span></span><button class="btn" data-action="start">加载模型</button>`;
+  }
+  b.hidden = !html;
+  b.className = `banner${bad ? ' bad' : ''}`;
+  b.innerHTML = html;
+}
+
+// ---------- 图片 ----------
+async function prepareImage(file) {
+  const bitmap = await createImageBitmap(file);
+  const maxSide = settings.imageSize;
+  const scale = maxSide ? Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height)) : 1;
+  const w = Math.max(1, Math.round(bitmap.width * scale));
+  const h = Math.max(1, Math.round(bitmap.height * scale));
+  let blob = file;
+  if (scale < 1 || !['image/png', 'image/jpeg'].includes(file.type)) {
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, w, h);
+    blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
+  }
+  bitmap.close();
+  if (imageURL) URL.revokeObjectURL(imageURL);
+  imageURL = URL.createObjectURL(blob);
+  imageData = await blob.arrayBuffer();
+  imageName = file.name || '图片';
+  syncComposer();
+}
+
+function dropImage() {
+  if (imageURL) URL.revokeObjectURL(imageURL);
+  imageURL = null;
+  imageData = null;
+  imageName = '';
+  $('#file').value = '';
+  syncComposer();
+}
+
+// ---------- 跨源隔离 ----------
+async function ensureIsolated() {
+  const url = new URL(location.href);
+  if (crossOriginIsolated) {
+    if (url.searchParams.has('coi')) {
+      url.searchParams.delete('coi');
+      window.history.replaceState(null, '', url);
+    }
+    return true;
+  }
+  if (!('serviceWorker' in navigator)) return false;
+  const n = Number(url.searchParams.get('coi') || 0);
+  if (n >= 3) return false;
+  try {
+    await navigator.serviceWorker.register(asset('./coi-sw.js'));
+    await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) {
+      await new Promise(resolve => {
+        navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true });
+        setTimeout(resolve, 1500);
+      });
+    }
+  } catch { return false; }
+  url.searchParams.set('coi', String(n + 1));
+  location.replace(url.href);
+  return new Promise(() => {});
+}
+
+// ---------- 模型来源 ----------
+let localModelsCache;
+async function localModels() {
+  if (localModelsCache !== undefined) return localModelsCache;
+  try {
+    const res = await fetch('./__models', { cache: 'no-store' });
+    if (!res.ok) return (localModelsCache = null);
+    const list = await res.json();
+    const main = Array.isArray(list)
+      ? list.find(f => f.name === MODEL_FILE) || list.find(f => /Q4_K_M/.test(f.name))
+      : null;
+    if (!main) return (localModelsCache = null);
+    const proj = list.find(f => f.name === MMPROJ_FILE) || list.find(f => /mmproj/.test(f.name));
+    return (localModelsCache = {
+      url: new URL(main.url, location.href).href,
+      mmprojUrl: proj ? new URL(proj.url, location.href).href : undefined,
+      local: true,
+      totalBytes: main.bytes + (proj?.bytes || 0),
+    });
+  } catch {
+    return (localModelsCache = null);
+  }
+}
+async function resolveSource() {
+  const local = await localModels();
+  if (local) return local;
+  const base = SOURCES[settings.source]?.base || SOURCES.modelscope.base;
+  return {
+    url: base + MODEL_FILE,
+    mmprojUrl: base + MMPROJ_FILE,
+    local: false,
+    totalBytes: FIRST_LOAD_MB * 1e6,
+  };
+}
+const sourceMatches = (m, src) => m.url === src.url && (m.mmprojUrl || '') === (src.mmprojUrl || '');
+
+// ---------- GPU 探测 ----------
+async function detectGpu() {
+  if (!navigator.gpu) return { ok: false, reason: '浏览器不支持 WebGPU' };
+  try {
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) return { ok: false, reason: '没有可用的 GPU' };
+    if (!adapter.features.has('shader-f16')) return { ok: false, reason: 'GPU 不支持 shader-f16' };
+    const info = adapter.info || {};
+    return { ok: true, name: `${info.vendor || ''} ${info.architecture || ''}`.trim() || 'WebGPU' };
+  } catch (e) {
+    return { ok: false, reason: String(e.message || e) };
+  }
+}
+
+// ---------- 加载 ----------
+function progressUI(loaded, total, onGate) {
+  const pct = total > 0 ? Math.min(100, (loaded / total) * 100) : 0;
+  const bar = onGate ? $('#obBar') : $('#bannerBar');
+  const txt = onGate ? $('#obDlText') : $('#bannerText');
+  const mb = n => (n / 1e6).toFixed(0);
+  if (bar) bar.style.width = `${pct.toFixed(1)}%`;
+  if (txt) txt.textContent = total > 0
+    ? `正在下载 ${mb(loaded)} / ${mb(total)} MB（只需一次，之后走缓存）`
+    : `正在下载 ${mb(loaded)} MB…`;
+}
+
+async function start() {
+  if (loading || ready) return;
+  loading = true;
+  if (model) { try { await model.exit(); } catch { } model = null; }
+
+  const cta = $('#btnStart');
+  cta.disabled = true;
+  cta.textContent = '准备中…';
+  $('#obHint').textContent = '正在检查环境…';
+  setStatus('busy', '准备中');
+  renderBanner();
+
+  try {
+    const isolated = await ensureIsolated();
+    if (!isolated) throw new Error('当前页面无法启用跨源隔离（需要 Service Worker / HTTPS）。请用 Chrome、Edge 或 Safari 打开，或改用 npm run serve 的本地服务。');
+
+    const src = await resolveSource();
+    log('模型来源', src.local ? '本地 /models' : SOURCES[settings.source].label);
+
+    let wantGpu = false;
+    if (settings.backend === 'gpu') wantGpu = true;
+    else if (settings.backend === 'auto') {
+      const g = await detectGpu();
+      wantGpu = g.ok;
+      log('WebGPU 探测', g.ok ? g.name : `不可用：${g.reason}`);
+      $('#obDevice').textContent = g.ok ? `显卡：${g.name} · 走 WebGPU` : `没有可用的 WebGPU（${g.reason}），用 CPU 兜底`;
+    }
+
+    await loadModel(src, wantGpu);
+    $('#gate').hidden = true;
+  } catch (e) {
+    loading = false;
+    cta.disabled = false;
+    cta.textContent = '重试';
+    $('#obHint').textContent = `启动失败：${e.message || e}`;
+    setStatus('error', '启动失败');
+    log('启动失败', String(e.stack || e));
+    renderBanner();
+  }
+}
+
+async function loadModel(src, wantGpu) {
+  $('#obHint').textContent = '准备推理引擎…';
+  setStatus('busy', '加载中');
+  log('推理引擎', ENGINE_LABEL);
+  model = new Wllama({ default: wasmUrl }, { logger: { log, debug: log, warn: log, error: log } });
+  model.setCompat(compatResources);
+
+  let cached = null;
+  try {
+    const all = await model.modelManager.getModels();
+    cached = all.find(m => sourceMatches(m, src)) || null;
+  } catch { /* ignore */ }
+
+  let entry = cached;
+  if (entry && entry.size < 0) entry = null;
+  if (!entry) {
+    $('#obDl').hidden = false;
+    setStatus('busy', '下载模型中');
+    $('#obHint').textContent = '正在下载模型（只需一次）…';
+    entry = await model.modelManager.downloadModel(
+      { url: src.url, mmprojUrl: src.mmprojUrl },
+      { progressCallback: ({ loaded, total }) => progressUI(loaded, total, true) }
+    );
+    $('#obDl').hidden = true;
+  } else {
+    log('使用已缓存模型', `${(cached.size / 1e6).toFixed(0)} MB`);
+    $('#obHint').textContent = '已找到本地缓存，直接加载…';
+  }
+
+  async function attempt(gpu) {
+    const threads = Math.max(
+      1,
+      Number(new URLSearchParams(location.search).get('threads')) ||
+        Math.floor((navigator.hardwareConcurrency || 4) / 2)
+    );
+    const options = {
+      n_ctx: settings.ctx,
+      n_threads: threads,
+      n_batch: 2048,
+      n_ubatch: 512,
+      n_gpu_layers: gpu ? 99999 : 0,
+      offload_kqv: gpu,
+      mmproj_offload: gpu,
+      jinja: true,
+      reasoning: false,
+      log_level: 2,
+    };
+    log('加载模型', { backend: gpu ? 'WebGPU' : 'CPU', ...options });
+    await model.loadModel(entry, options);
+    backend = gpu ? 'gpu' : 'cpu';
+  }
+
+  try {
+    await attempt(wantGpu);
+  } catch (e) {
+    log('加载失败', String(e.message || e));
+    if (!wantGpu) throw e;
+    setStatus('busy', '回退到 CPU');
+    $('#obHint').textContent = 'GPU 加载失败，改用 CPU 重试…';
+    try { await model.exit(); } catch { }
+    await attempt(false);
+  }
+
+  hasVision = model.supportInputModality('image');
+  log('已加载', { hasVision, backend });
+
+  ready = true;
+  loading = false;
+  setStatus('ready', backend === 'gpu' ? '就绪 · GPU' : '就绪 · CPU');
+  renderBanner();
+  syncComposer();
+  $('#prompt').focus();
+
+  const c = cur();
+  if (isBlank(c)) {
+    c.items.push({
+      type: 'ai',
+      id: uid('it'),
+      at: Date.now(),
+      text: hasVision ? '好了，发一张图片，或者直接和我聊聊。' : '模型已加载，但没有检测到视觉能力（mmproj 未生效），只能文字对话。',
+    });
+    persistConvs();
+    renderAll();
+  }
+}
+
+// ---------- 发送 ----------
+async function send() {
+  if (!ready || busy) return;
+  const input = $('#prompt');
+  const text = input.value.trim();
+  if (!text && !imageData) return;
+
+  const userText = text || '请描述这张图片。';
+  const imgURL = imageURL;
+  const imgData = imageData;
+
+  const c = cur();
+  if (c.title === '新对话') c.title = userText.slice(0, 24) || '看图对话';
+
+  input.value = '';
+  dropImage();
+
+  c.items.push({ type: 'user', id: uid('it'), at: Date.now(), text: userText, atts: imgURL ? [{ name: imageName || '图片', url: imgURL }] : undefined });
+  const out = { type: 'ai', id: uid('it'), at: Date.now(), text: '', streaming: true };
+  c.items.push(out);
+  c.at = Date.now();
+  persistConvs();
+  renderAll();
+  scrollToEnd();
+
+  busy = true;
+  syncComposer();
+  setStatus('busy', '思考中');
+
+  const messages = [...(c.history || []), {
+    role: 'user',
+    content: imgData
+      ? [{ type: 'image', data: imgData.slice(0) }, { type: 'text', text: userText }]
+      : userText,
+  }];
+
+  abortCtrl = new AbortController();
+  const started = performance.now();
+  let firstAt = null;
+  let answer = '';
+  let lastPaint = 0;
+
+  const paint = () => {
+    const el = document.querySelector(`.msg-ai[data-id="${out.id}"] .content`);
+    if (el) el.innerHTML = md(answer);
+  };
+
+  try {
+    const stream = await model.createChatCompletion({
+      messages,
+      max_tokens: settings.maxTokens,
+      temperature: 0.3,
+      stream: true,
+      cache_prompt: true,
+      abortSignal: abortCtrl.signal,
+    });
+
+    for await (const chunk of stream) {
+      const d = chunk.choices?.[0]?.delta?.content || '';
+      if (!d) continue;
+      if (firstAt === null) firstAt = performance.now();
+      answer += d;
+      const now = performance.now();
+      if (now - lastPaint > 60) {
+        paint();
+        scrollToEnd();
+        lastPaint = now;
+      }
+      if (chunk.prompt_progress) {
+        const p = chunk.prompt_progress;
+        if (p.total && p.processed < p.total) setStatus('busy', `读图中 ${p.processed}/${p.total}`);
+      }
+    }
+
+    out.text = answer;
+    out.streaming = false;
+    const totalMs = performance.now() - started;
+    const ttft = firstAt ? firstAt - started : null;
+    out.stat = [ttft ? `首字 ${(ttft / 1000).toFixed(2)} s` : null, `总 ${(totalMs / 1000).toFixed(1)} s`].filter(Boolean).join(' · ');
+    out.at = Date.now();
+
+    pushHistory(c, userText, answer, !!imgData);
+    setStatus('ready', backend === 'gpu' ? '就绪 · GPU' : '就绪 · CPU');
+  } catch (e) {
+    out.streaming = false;
+    const aborted = abortCtrl?.signal.aborted;
+    if (aborted) {
+      out.text = answer ? `${answer}\n\n（已停止）` : '已停止。';
+      if (answer) pushHistory(c, userText, answer, !!imgData);
+      setStatus(ready ? 'ready' : 'idle', ready ? (backend === 'gpu' ? '就绪 · GPU' : '就绪 · CPU') : '未加载');
+    } else {
+      out.error = true;
+      out.text = `出错了：${e.message || e}`;
+      setStatus('error', '出错');
+    }
+    log(aborted ? '已停止生成' : '生成失败', String(e.stack || e));
+  } finally {
+    abortCtrl = null;
+    busy = false;
+    persistConvs();
+    renderAll();
+    scrollToEnd();
+    $('#prompt').focus();
+  }
+}
+
+function pushHistory(c, userText, answer, withImage) {
+  c.history = c.history || [];
+  c.history.push({ role: 'user', content: withImage ? `${userText}（附图）` : userText });
+  c.history.push({ role: 'assistant', content: answer });
+  if (c.history.length > 8) c.history = c.history.slice(c.history.length - 8);
+}
+
+function regen(id) {
+  if (!ready || busy) return;
+  const c = cur();
+  const i = c.items.findIndex(it => it.id === id);
+  if (i < 0) return;
+  // 去掉这一条和它后面的一切，再用最后一条用户消息重发
+  c.items.splice(i);
+  const lastUser = [...c.items].reverse().find(it => it.type === 'user');
+  if (!lastUser) { renderAll(); return; }
+  c.items.splice(c.items.indexOf(lastUser));
+  $('#prompt').value = lastUser.text === '请描述这张图片。' ? '' : lastUser.text;
+  syncComposer();
+  renderAll();
+  toast('已回到上一条问题，回车重发');
+}
+
+// ---------- Toast ----------let toastTimer = null;
+function toast(msg, actionText, action) {
+  const el = $('#toast');
+  el.innerHTML = `<span>${esc(msg)}</span>${actionText ? `<button type="button" data-action="toast-act">${esc(actionText)}</button>` : ''}`;
+  el.hidden = false;
+  el._action = action;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 4200);
+}
+
+// ---------- 设置 ----------
+const TABS = [
+  { id: 'general', name: '通用', icon: 'gear' },
+  { id: 'infer', name: '推理', icon: 'chip' },
+  { id: 'cache', name: '缓存', icon: 'download' },
+  { id: 'about', name: '关于', icon: 'shield' },
+];
+let settingsTab = 'general';
+
+function renderSettings() {
+  const el = $('#settings');
+  if (el.hidden) return;
+  const t = theme.get();
+  const body = {
+    general: generalTab(t),
+    infer: inferTab(),
+    cache: cacheTab(),
+    about: aboutTab(),
+  }[settingsTab] || '';
+
+  el.innerHTML = `<div class="set-head"><span class="grow">设置</span><button class="icon-btn" data-action="close-settings" aria-label="关闭设置" title="关闭">${icon('close')}</button></div>
+    <nav class="set-nav">${TABS.map(x => `<button data-action="set-tab" data-tab="${x.id}"${x.id === settingsTab ? ' aria-current="page"' : ''}>${icon(x.icon)}${x.name}</button>`).join('')}</nav>
+    <div class="set-body"><div class="set-in">${body}</div></div>`;
+  const lg = $('#log');
+  if (lg) lg.textContent = logLines.join('\n');
+}
+
+function generalTab(t) {
+  return `<h2>通用</h2><p>外观和下载源。一般不需要动。</p>
+    <h3>外观</h3>
+    <div class="row"><div><b>主题</b><small>跟随系统，或手动锁定浅色 / 深色</small></div>
+      <div class="ctrl"><select id="setTheme">
+        <option value="system"${t === 'system' ? '' : ''}>跟随系统</option>
+        <option value="light">浅色</option>
+        <option value="dark">深色</option>
+      </select></div></div>
+    <h3>模型下载源</h3>
+    <div class="row"><div><b>下载源</b><small>首次下载 1.6 GB 时用哪个镜像</small></div>
+      <div class="ctrl"><select id="setSource">
+        <option value="modelscope">魔搭 ModelScope（国内快）</option>
+        <option value="hfmirror">HuggingFace 镜像 hf-mirror</option>
+      </select></div></div>
+    <div class="row"><div><b>计算后端</b><small>自动会优先用 WebGPU，失败退回 CPU</small></div>
+      <div class="ctrl"><select id="setBackend">
+        <option value="auto">自动</option>
+        <option value="gpu">WebGPU</option>
+        <option value="cpu">CPU</option>
+      </select></div></div>`;
+}
+
+function inferTab() {
+  return `<h2>推理</h2><p>改完需要重新加载模型才生效。</p>
+    <h3>上下文</h3>
+    <div class="row"><div><b>上下文长度</b><small>越大越能记住更长的对话，也更吃内存</small></div>
+      <div class="ctrl"><select id="setCtx">
+        ${[2048, 4096, 8192].map(n => `<option value="${n}">${n} token</option>`).join('')}
+      </select></div></div>
+    <h3>图片</h3>
+    <div class="row"><div><b>图片最长边</b><small>越小越快，448 一般够看清单据</small></div>
+      <div class="ctrl"><select id="setImgSize">
+        <option value="448">448 px（推荐）</option>
+        <option value="896">896 px（更清晰、更慢）</option>
+        <option value="0">保持原图</option>
+      </select></div></div>
+    <h3>输出</h3>
+    <div class="row"><div><b>最多输出 token</b><small>回答的上限，超了会截断</small></div>
+      <div class="ctrl"><input id="setMaxTok" type="number" min="32" max="2048" step="32"></div></div>
+    <h3>引擎</h3>
+    <div class="row"><div><b>推理引擎</b><small>${esc(ENGINE_LABEL)}（在 engine.js 里按 ?engine= 切换）</small></div>
+      <div class="ctrl"><span class="pill">${esc(ENGINE)}</span></div></div>
+    <div class="row"><div><b>应用</b><small>保存后重新加载页面</small></div>
+      <div class="ctrl"><button class="btn primary" data-action="apply-settings">应用并重新加载</button></div></div>`;
+}
+
+function cacheTab() {
+  return `<h2>缓存</h2><p>模型存在浏览器里，下次打开不用再下载。</p>
+    <div class="row"><div><b>已缓存</b><small id="cacheInfo">正在读取…</small></div>
+      <div class="ctrl"><button class="btn" data-action="clear-cache">${icon('trash')}清除模型</button></div></div>
+    <h3>运行日志</h3>
+    <pre class="log" id="log"></pre>`;
+}
+
+function aboutTab() {
+  return `<h2>关于</h2><p>一个在浏览器里跑的看图对话小模型。</p>
+    <h3>模型</h3>
+    <div class="row"><div><b>MiniCPM-V 4.7 1B</b><small>Q4_K_M 量化，约 641 MB；视觉投影 mmproj 约 1059 MB</small></div></div>
+    <h3>引擎</h3>
+    <div class="row"><div><b>${esc(ENGINE_LABEL)}</b><small>llama.cpp 的 WebGPU 构建，跑在 WASM + WebGPU 上</small></div></div>
+    <h3>隐私</h3>
+    <div class="row"><div><b>只在这台设备上处理</b><small>图片和文字不会离开浏览器。首次下载模型需要联网，之后断网也能用。</small></div></div>`;
+}
+
+function openSettings(tab) {
+  if (tab) settingsTab = tab;
+  $('#settings').hidden = false;
+  renderSettings();
+  syncSettingsControls();
+  loadCacheInfo();
+}
+function closeSettings() { $('#settings').hidden = true; }
+
+function syncSettingsControls() {
+  const t = localStorage.getItem('minicpm.theme') || 'system';
+  if ($('#setTheme')) $('#setTheme').value = t;
+  if ($('#setSource')) $('#setSource').value = settings.source;
+  if ($('#setBackend')) $('#setBackend').value = settings.backend;
+  if ($('#setCtx')) $('#setCtx').value = String(settings.ctx);
+  if ($('#setImgSize')) $('#setImgSize').value = String(settings.imageSize);
+  if ($('#setMaxTok')) $('#setMaxTok').value = settings.maxTokens;
+}
+
+async function loadCacheInfo() {
+  const el = $('#cacheInfo');
+  if (!el) return;
+  try {
+    const mgr = window.__cacheManager;
+    const list = mgr ? await mgr.modelManager.getModels() : [];
+    if (!list.length) { el.textContent = '还没有缓存模型。'; return; }
+    const mb = list.reduce((n, m) => n + Math.max(0, m.size), 0) / 1e6;
+    el.textContent = `已缓存 ${mb.toFixed(0)} MB，下次打开无需重新下载。`;
+  } catch {
+    el.textContent = '读取缓存失败。';
+  }
+}
+
+async function applySettings() {
+  if ($('#setSource')) settings.source = $('#setSource').value;
+  if ($('#setBackend')) settings.backend = $('#setBackend').value;
+  if ($('#setCtx')) settings.ctx = Number($('#setCtx').value) || 4096;
+  if ($('#setImgSize')) settings.imageSize = Number($('#setImgSize').value);
+  if ($('#setMaxTok')) settings.maxTokens = Number($('#setMaxTok').value) || 512;
+  saveSettings();
+  location.reload();
+}
+
+async function clearCache() {
+  try {
+    const mgr = window.__cacheManager;
+    const list = mgr ? await mgr.modelManager.getModels() : [];
+    if (!list.length) { toast('当前没有缓存的模型'); return; }
+    const mb = list.reduce((n, m) => n + Math.max(0, m.size), 0) / 1e6;
+    if (!confirm(`确定清除已下载的 ${mb.toFixed(0)} MB 模型？下次打开需要重新下载。`)) return;
+    for (const m of list) await m.remove();
+    toast('已清除，刷新后需要重新下载');
+    loadCacheInfo();
+    renderBanner();
+  } catch (e) {
+    toast(`清除失败：${e.message || e}`);
+  }
+}
+
+// ---------- 事件 ----------
+document.addEventListener('click', e => {
+  const btn = e.target.closest('[data-action]');
+  if (!btn) return;
+  const a = btn.dataset.action;
+  const id = btn.dataset.id;
+
+  switch (a) {
+    case 'toggle-nav': {
+      const app = $('#app');
+      app.classList.toggle('nav-open');
+      if (matchMedia('(max-width:820px)').matches) {
+        // 手机上是抽屉，开合都走 nav-open
+      } else {
+        app.classList.toggle('nav-collapsed');
+      }
+      break;
+    }
+    case 'new-task': newConv(); closeSettings(); closeDrawer(); break;
+    case 'open-task': currentId = id; renderAll(); persistConvs(); closeSettings(); closeDrawer(); break;
+    case 'del-task': {
+      const c = convs.find(x => x.id === id);
+      if (c && !confirm(`删除「${c.title}」？`)) return;
+      deleteConv(id);
+      break;
+    }
+    case 'use-prompt':
+      $('#prompt').value = btn.dataset.prompt || '';
+      syncComposer();
+      $('#prompt').focus();
+      break;
+    case 'drop-image': dropImage(); break;
+    case 'copy-msg': {
+      const it = cur().items.find(x => x.id === id);
+      if (it) navigator.clipboard?.writeText(it.text || '').then(() => toast('已复制'));
+      break;
+    }
+    case 'copy-code': {
+      const pre = btn.closest('.code')?.querySelector('code');
+      if (pre) navigator.clipboard?.writeText(pre.textContent || '').then(() => toast('已复制'));
+      break;
+    }
+    case 'regen': regen(id); break;
+    case 'start': start(); break;
+    case 'open-settings': openSettings(btn.dataset.tab); break;
+    case 'close-settings': closeSettings(); break;
+    case 'set-tab': settingsTab = btn.dataset.tab; renderSettings(); syncSettingsControls(); loadCacheInfo(); break;
+    case 'apply-settings': applySettings(); break;
+    case 'clear-cache': clearCache(); break;
+    case 'toast-act': $('#toast')._action?.(); $('#toast').hidden = true; break;
+  }
+});
+
+document.addEventListener('change', e => {
+  if (e.target.id === 'setTheme') theme.set(e.target.value);
+});
+
+$('#btnStart').addEventListener('click', start);
+$('#btnSetFromGate').addEventListener('click', () => { $('#gate').hidden = true; $('#prompt').focus(); });
+
+$('#composer').addEventListener('submit', e => {
+  e.preventDefault();
+  if (busy) abortCtrl?.abort();
+  else send();
+});
+
+$('#btnAttach').addEventListener('click', () => $('#file').click());
+$('#file').addEventListener('change', async () => {
+  const f = $('#file').files?.[0];
+  if (!f) return;
+  try { await prepareImage(f); }
+  catch (e) { toast(`图片读取失败：${e.message || e}`); }
+});
+
+$('#prompt').addEventListener('input', syncComposer);
+$('#prompt').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+});
+
+$('#search').addEventListener('input', renderNav);
+
+$('#headTitle').addEventListener('click', () => {
+  const c = cur();
+  const v = prompt('重命名这条对话', c.title);
+  if (v == null) return;
+  c.title = v.trim() || c.title;
+  renderAll(); persistConvs();
+});
+
+$('#scroll').addEventListener('scroll', () => {
+  $('#head').classList.toggle('scrolled', $('#scroll').scrollTop > 4);
+});
+
+// 拖图片进来
+document.addEventListener('dragover', e => { if (e.dataTransfer?.types.includes('Files')) e.preventDefault(); });
+document.addEventListener('drop', async e => {
+  const f = [...(e.dataTransfer?.files || [])].find(x => x.type.startsWith('image/'));
+  if (!f) return;
+  e.preventDefault();
+  try { await prepareImage(f); } catch { toast('图片读取失败'); }
+});
+
+// 快捷键
+document.addEventListener('keydown', e => {
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.key.toLowerCase() === 'n') { e.preventDefault(); newConv(); }
+  else if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#search').focus(); }
+  else if (e.key === 'Escape') {
+    if (!$('#settings').hidden) closeSettings();
+    else if (busy) abortCtrl?.abort();
+  }
+});
+
+// ---------- 初始化 ----------
+(async () => {
+  loadConvs();
+  renderAll();
+  syncComposer();
+  $('#themeColor').content = document.documentElement.dataset.theme === 'dark' ? '#0F1412' : '#F1F3EE';
+
+  // 设备与缓存探测
+  const g = await detectGpu().catch(() => ({ ok: false, reason: '探测失败' }));
+  $('#obDevice').textContent = g.ok ? `显卡：${g.name} · 会用 WebGPU` : `没有可用的 WebGPU（${g.reason}）· 用 CPU 兜底`;
+
+  try {
+    const mgr = new Wllama({ default: wasmUrl }, { logger: { log: () => { }, debug: () => { }, warn: () => { }, error: () => { } } });
+    window.__cacheManager = mgr;
+    const list = await mgr.modelManager.getModels();
+    if (list.length) {
+      const mb = list.reduce((n, m) => n + Math.max(0, m.size), 0) / 1e6;
+      $('#btnStart').textContent = `开始使用（已缓存 ${mb.toFixed(0)} MB）`;
+      $('#obHint').textContent = '模型已经在浏览器里了，点开始就直接加载。';
+      // 已经缓存过，就不必看首屏，直接进对话
+      $('#gate').hidden = true;
+      setStatus('warn', '点这里加载');
+      renderBanner();
+    }
+  } catch { /* ignore */ }
+
+  const local = await localModels().catch(() => null);
+  if (local) {
+    $('#btnStart').textContent = '开始使用（本地模型）';
+    $('#obHint').textContent = '检测到 /models 里的本地权重，不下载。';
+  }
+
+  if (!crossOriginIsolated) {
+    $('#obHint').textContent = '正在启用跨源隔离，页面会自动刷新一次…';
+    await ensureIsolated();
+  } else if (new URL(location.href).searchParams.has('coi')) {
+    const u = new URL(location.href);
+    u.searchParams.delete('coi');
+    window.history.replaceState(null, '', u);
+  }
+
+  $('#prompt').focus();
+})();

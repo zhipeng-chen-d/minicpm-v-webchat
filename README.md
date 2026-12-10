@@ -69,11 +69,14 @@ node serve.mjs
 ## 文件结构
 
 ```
-index.html      聊天界面（面向使用者）
-chat.js         对话逻辑：加载 / 流式生成 / 中止 / 图片预处理
-chat.css        样式
+index.html      聊天界面（LComni 皮肤，正式入口）
+lcomni.js       对话逻辑：加载 / 流式生成 / 中止 / 图片预处理
+lcomni.css      界面样式（青瓷 / 墨 / 朱砂 token，浅色与深色）
+classic.html    上一版深色界面（保留对照）
+chat.js         classic.html 的逻辑
+chat.css        classic.html 的样式
 coi-sw.js       Service Worker：给静态托管注入 COOP/COEP
-lab.html        原来的性能实验台（保留，可调 n_batch / Flash Attention 等）
+lab.html        性能实验台（保留，可调 n_batch / Flash Attention 等）
 app.js          lab.html 的逻辑
 engine.js       选择引擎（omni / upstream）与 wasm 路径
 vendor/         wllama 3.13.0 的 wasm 与 compat 构建
@@ -81,6 +84,10 @@ vendor-omni/    llama.cpp-omni 构建的 wasm 与 compat 构建
 serve.mjs       本地服务：Range + COOP/COEP + /models 挂载
 tools/gguf-inspect.mjs   读 GGUF 头，检查版本/张量兼容性
 ```
+
+界面配色不是随手取的：`lcomni.css` 里的 `--chrome / --surface / --ink / --jade / --cinnabar`
+逐字来自 `lhtool/minicpm-design/tokens/*.json`，改色请先改 token 再同步过来。
+`ui.html` 是同一套设计的高保真原型（不接引擎），留着对照。
 
 ## 为什么必须升级 wllama
 

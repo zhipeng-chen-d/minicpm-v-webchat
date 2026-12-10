@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>看图对话 · MiniCPM-V 4.7 1B</title>
+<meta name="description" content="在浏览器里直接运行的看图对话模型：MiniCPM-V 4.7 1B + wllama，模型不上传、照片不出本机。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23101a2b'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%236c8cff'/%3E%3Ccircle cx='16' cy='16' r='2.6' fill='%23101a2b'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="./chat.css">
+</head>
+<body>
+
+<header>
+  <div class="logo">◉</div>
+  <div>
+    <h1>看图对话</h1>
+    <div class="sub">MiniCPM-V 4.7 1B · 全部在你的浏览器里运行</div>
+  </div>
+  <div class="spacer"></div>
+  <span class="pill" id="status"><span class="dot"></span><span id="status-text">未加载</span></span>
+  <button class="icon-btn" id="btn-settings">设置</button>
+</header>
+
+<main id="main">
+  <div class="wrap" id="messages">
+    <!-- 首屏 -->
+    <div class="gate" id="gate">
+      <h2>发张图片，让它讲讲看到了什么</h2>
+      <p>
+        这个网页里没有服务器。模型（约 1.6&nbsp;GB）第一次会下载并缓存在你的浏览器里，
+        之后打开几乎瞬间可用。<b>你的照片不会被上传到任何地方。</b>
+      </p>
+      <div class="facts">
+        <div class="fact"><b>模型</b><span>MiniCPM-V 4.7 1B（Q4 量化）</span></div>
+        <div class="fact"><b>能力</b><span>看图描述 · 文字对话</span></div>
+        <div class="fact" id="cache-fact"><b>首次加载</b><span>需要下载约 1.6 GB</span></div>
+      </div>
+      <button class="big-btn" id="btn-start">开始使用</button>
+      <div class="progress" id="progress" hidden><i id="bar"></i></div>
+      <p class="hint" id="gate-hint">建议用 Chrome / Edge（有 WebGPU 会快很多），Safari 也能跑。</p>
+    </div>
+  </div>
+</main>
+
+<footer>
+  <div class="composer">
+    <div class="thumbs" id="thumbs"></div>
+    <div class="row">
+      <button class="attach" id="btn-attach" title="添加图片">+</button>
+      <input type="file" id="file" accept="image/png,image/jpeg,image/webp" hidden>
+      <textarea id="input" rows="1" placeholder="问点什么，或先加一张图片…"></textarea>
+      <button class="send" id="btn-send" title="发送">↑</button>
+    </div>
+  </div>
+  <div class="footnote">
+    <span id="backend-note">模型：本地浏览器缓存</span>
+    <span>推理不联网 · 断网也能用</span>
+    <span><a href="./lab.html" style="color:#6c7f99">性能实验台</a></span>
+  </div>
+</footer>
+
+<!-- 设置 -->
+<div class="sheet" id="sheet">
+  <div class="card">
+    <h3>设置</h3>
+    <p class="hint">一般不需要动。改完点「应用」会重新加载模型。</p>
+
+    <div class="field">
+      <label>模型下载源</label>
+      <select id="sel-source">
+        <option value="modelscope">魔搭 ModelScope（国内快）</option>
+        <option value="hfmirror">HuggingFace 镜像 hf-mirror</option>
+      </select>
+    </div>
+
+    <div class="field">
+      <label>计算后端</label>
+      <select id="sel-backend">
+        <option value="auto">自动（有 GPU 就用 GPU）</option>
+        <option value="gpu">WebGPU</option>
+        <option value="cpu">CPU（兜底）</option>
+      </select>
+    </div>
+
+    <div class="field">
+      <label>推理引擎</label>
+      <select id="sel-engine">
+        <option value="omni">omni（llama.cpp-omni，推荐）</option>
+        <option value="upstream">wllama 3.13.0（原版，用于对比）</option>
+      </select>
+    </div>
+
+    <details class="adv">
+      <summary>高级参数</summary>
+      <div class="field">
+        <label>上下文长度（token）</label>
+        <input type="number" id="num-ctx" value="4096" min="1024" max="16384" step="1024">
+      </div>
+      <div class="field">
+        <label>图片最长边（越小越快）</label>
+        <select id="sel-imgsize">
+          <option value="448">448 px（推荐）</option>
+          <option value="896">896 px（更清晰、更慢）</option>
+          <option value="0">保持原图</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>最多输出 token</label>
+        <input type="number" id="num-maxtok" value="512" min="32" max="2048" step="32">
+      </div>
+    </details>
+
+    <div class="actions">
+      <button class="big-btn" id="btn-apply" style="flex:1">应用并重新加载</button>
+      <button class="icon-btn" id="btn-close">关闭</button>
+    </div>
+
+    <div class="field" style="margin-top:18px">
+      <label>浏览器缓存</label>
+      <p class="hint" id="cache-info" style="margin:0 0 8px">模型下载后会存在浏览器里，下次打开无需重新下载。</p>
+      <button class="icon-btn" id="btn-clear-cache">清除已下载的模型</button>
+    </div>
+
+    <details class="adv">
+      <summary>运行日志</summary>
+      <pre class="log" id="log"></pre>
+    </details>
+  </div>
+</div>
+
+<script type="module" src="./chat.js"></script>
+</body>
+</html>
