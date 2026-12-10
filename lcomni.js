@@ -79,6 +79,15 @@ const logLines = [];
 // 已发送图片的原始字节，重新生成时还要用；刷新后自然就没有了
 const imgStore = new Map();
 
+// 现场排查用：控制台里 __omni.state 看当前配置，__omni.probe() 复测一次首字
+window.__omni = {
+  get state() {
+    return { ready, backend, tightMem, gpuLockHeld, gpuBusyHint, lastProbeMs };
+  },
+  probe: () => (ready && model ? probeTtft() : Promise.reject(new Error('模型还没加载'))),
+  locks: () => navigator.locks?.query?.(),
+};
+
 function log(...args) {
   const line = args.map(a => (typeof a === 'string' ? a : safeJSON(a))).join(' ');
   logLines.push(line);
@@ -382,7 +391,10 @@ function renderBanner() {
     html = `${icon('download')}<span class="txt"><b>正在加载模型</b> <span id="bannerText">准备中…</span><div class="dl-bar"><i id="bannerBar" style="width:0%"></i></div></span>`;
   } else if (!ready) {
     bad = true;
-    html = `${icon('alert')}<span class="txt"><b>模型还没加载</b> <span>加载之后才能发送。你写的内容会留在这里。</span></span><button class="btn" data-action="start">加载模型</button>`;
+    const txt = gpuBusyHint
+      ? `<b>显卡被另一个窗口占用</b> <span>同一块显卡同时跑两份模型会慢 8 倍，关掉那个窗口再点这里。</span>`
+      : `<b>模型还没加载</b> <span>加载之后才能发送。你写的内容会留在这里。</span>`;
+    html = `${icon('alert')}<span class="txt">${txt}</span><button class="btn" data-action="start">${gpuBusyHint ? '重试' : '加载模型'}</button>`;
   }
   b.hidden = !html;
   b.className = `banner${bad ? ' bad' : ''}`;
@@ -518,6 +530,74 @@ async function detectGpu() {
   }
 }
 
+// ---------- 跨标签页显存互斥 ----------
+// 同一块显卡上再塞第二份模型（或者另一个开着大 batch 的页面），总量一过线，
+// 驱动就把权重降级到慢速内存：纯文字首字从 1 s 变成 8 s。所以同一时间只让
+// 一个标签页持有 GPU 模型，后来者先提示，等前一个关掉或卸载再加载。
+// 用 Web Locks 而不是 localStorage 心跳：锁由浏览器托管，页面崩了也会自动释放。
+const GPU_LOCK = 'minicpm-v-gpu-model';
+const GUARD_MS = 2500;
+const urlParam = k => new URLSearchParams(location.search).get(k);
+let gpuLockHeld = false;
+let gpuLockRelease = null;
+let gpuBusyHint = false;
+let gpuBusyPoll = 0;
+let tightMem = false;
+let lastProbeMs = null;
+
+async function tryGpuLock() {
+  if (!navigator.locks) return true;   // 老浏览器没有 Web Locks，只能放过
+  if (gpuLockHeld) return true;
+  let got = false;
+  let ran;
+  const started = new Promise(r => { ran = r; });
+  gpuLockRelease = null;
+  const req = navigator.locks.request(GPU_LOCK, { mode: 'exclusive', ifAvailable: true }, lock => {
+    ran();
+    if (!lock) return;                 // 已经有标签页占着，回调马上返回
+    got = true;
+    gpuLockHeld = true;
+    return new Promise(res => { gpuLockRelease = res; }); // 一直持有到 release / 关页
+  });
+  req.catch(() => { ran(); });
+  // 回调是异步调度的，光让出一次任务还不够，得等它真的跑过
+  await Promise.race([started, new Promise(r => setTimeout(r, 2000))]);
+  if (!got) gpuLockRelease = null;
+  return got;
+}
+
+function releaseGpuLock() {
+  gpuLockHeld = false;
+  const done = gpuLockRelease;
+  gpuLockRelease = null;
+  if (done) done();
+}
+
+// 别的窗口占着的时候每 2 s 问一次浏览器：锁空了就把按钮恢复，不用用户手动刷新
+function watchGpuLock() {
+  clearInterval(gpuBusyPoll);
+  if (!navigator.locks) return;
+  gpuBusyPoll = setInterval(async () => {
+    if (gpuLockHeld || ready || loading) { clearInterval(gpuBusyPoll); return; }
+    let free = true;
+    try {
+      const snap = await navigator.locks.query();
+      free = !(snap.held || []).some(l => l.name === GPU_LOCK);
+    } catch { /* query 不可用就当它空着 */ }
+    if (!free) return;
+    clearInterval(gpuBusyPoll);
+    gpuBusyHint = false;
+    const hint = $('#obHint');
+    if (hint) hint.textContent = '另一个窗口已经把显卡让出来了，可以加载。';
+    const cta = $('#btnStart');
+    if (cta) { cta.disabled = false; cta.textContent = '加载模型'; }
+    setStatus('idle', '未加载');
+    renderBanner();
+  }, 2000);
+}
+
+window.addEventListener('pagehide', releaseGpuLock);
+
 // ---------- 加载 ----------
 // 进度要同时喂给首屏和 banner：从 banner 点「加载模型」时首屏是关着的，
 // 只写首屏那个进度条就等于什么也没动。
@@ -552,6 +632,8 @@ function progressUI(loaded, total) {
 async function start() {
   if (loading || ready) return;
   loading = true;
+  gpuBusyHint = false;
+  clearInterval(gpuBusyPoll);
   if (model) { try { await model.exit(); } catch { } model = null; }
 
   const cta = $('#btnStart');
@@ -581,13 +663,39 @@ async function start() {
     $('#gate').hidden = true;
   } catch (e) {
     loading = false;
+    const occupied = e?.code === 'GPU_BUSY';
+    gpuBusyHint = occupied;
     cta.disabled = false;
     cta.textContent = '重试';
-    $('#obHint').textContent = `启动失败：${e.message || e}`;
-    setStatus('error', '启动失败');
-    log('启动失败', String(e.stack || e));
+    $('#obHint').textContent = occupied ? e.message : `启动失败：${e.message || e}`;
+    setStatus(occupied ? 'warn' : 'error', occupied ? '显卡被占用' : '启动失败');
+    log(occupied ? '显卡被另一个窗口占用' : '启动失败', String(e.stack || e));
     renderBanner();
+    if (occupied) watchGpuLock();
   }
+}
+
+// 静默跑一次最短的推理，返回首字延迟。第一遍带着 shader 编译，不能拿来判断，
+// 所以跑两遍取第二遍；正常 0.2-0.4 s，被顶满时是 6-9 s。
+async function probeTtft() {
+  const once = async () => {
+    const t0 = performance.now();
+    const stream = await model.createChatCompletion({
+      messages: [{ role: 'user', content: '1+1=' }],
+      max_tokens: 1,
+      temperature: 0,
+      stream: true,
+      cache_prompt: false,
+    });
+    for await (const chunk of stream) {
+      if (chunk.choices?.[0]?.delta?.content) return performance.now() - t0;
+    }
+    return performance.now() - t0;
+  };
+  await once();
+  const ms = await once();
+  lastProbeMs = ms;
+  return ms;
 }
 
 async function loadModel(src, wantGpu) {
@@ -620,7 +728,7 @@ async function loadModel(src, wantGpu) {
     $('#obHint').textContent = '已找到本地缓存，直接加载…';
   }
 
-  async function attempt(gpu) {
+  async function attempt(gpu, over = {}) {
     const threads = Math.max(
       1,
       Number(new URLSearchParams(location.search).get('threads')) ||
@@ -635,8 +743,8 @@ async function loadModel(src, wantGpu) {
     //   2048/512 → 8.6 s   2048/384 → 1.2 s   2048/256 → 1.1 s   512/128 → 1.3 s
     // 512 就是悬崖，取 256 留一倍余量；n_batch 保持 2048，长文/大图不用多做几轮。
     // ?nb=/?nub= 只是给现场调参和回归测试留的口子，默认值就是实测最优。
-    n_batch: Number(new URLSearchParams(location.search).get('nb')) || 2048,
-    n_ubatch: Number(new URLSearchParams(location.search).get('nub')) || 256,
+    n_batch: over.n_batch || Number(urlParam('nb')) || 2048,
+    n_ubatch: over.n_ubatch || Number(urlParam('nub')) || 256,
       n_gpu_layers: gpu ? 99999 : 0,
       offload_kqv: gpu,
       mmproj_offload: gpu,
@@ -649,6 +757,13 @@ async function loadModel(src, wantGpu) {
     backend = gpu ? 'gpu' : 'cpu';
   }
 
+  // 同一块显卡只允许一个标签页持有模型
+  if (wantGpu && !(await tryGpuLock())) {
+    const e = new Error('另一个标签页正在用这块显卡跑模型。同一块显卡跑两份会慢 8 倍，关掉那个页面再点重试。');
+    e.code = 'GPU_BUSY';
+    throw e;
+  }
+
   try {
     await attempt(wantGpu);
   } catch (e) {
@@ -658,14 +773,42 @@ async function loadModel(src, wantGpu) {
     $('#obHint').textContent = 'GPU 加载失败，改用 CPU 重试…';
     try { await model.exit(); } catch { }
     await attempt(false);
+    releaseGpuLock();   // 已经退回 CPU，就不占着显卡了
   }
 
-  hasVision = model.supportInputModality('image');
+  // 首字自检：静默跑两遍最短的推理。第一遍含 shader 编译，不算数；第二遍
+  // 首字超过 2.5 s 说明显存已经被顶满（健康时 0.2-0.4 s），自动降到 128 重载一次。
+  if (backend === 'gpu' && urlParam('guard') !== '0' && !urlParam('nb') && !urlParam('nub')) {
+    try {
+      let ms = await probeTtft();
+      if (ms > GUARD_MS) {
+        log('首字自检偏慢', `${(ms / 1000).toFixed(2)} s，降到 ubatch 128 重载`);
+        setStatus('busy', '显存偏紧，重载中');
+        $('#obHint').textContent = '显存偏紧，换更省内存的配置重载…';
+        try { await model.exit(); } catch { }
+        await attempt(true, { n_batch: 1024, n_ubatch: 128 });
+        ms = await probeTtft();
+      }
+      if (ms > GUARD_MS) {
+        tightMem = true;
+        log('显存仍然偏紧', `${(ms / 1000).toFixed(2)} s，可能有别的页面在占显卡`);
+        toast('首字偏慢：可能有别的页面占着显卡，关掉会明显更快');
+      } else {
+        log('首字自检通过', `${(ms / 1000).toFixed(2)} s`);
+      }
+    } catch (e) {
+      log('首字自检失败', String(e.message || e));
+    }
+  }
+
+  try { hasVision = model.supportInputModality('image'); } catch { hasVision = false; }
   log('已加载', { hasVision, backend });
 
   ready = true;
   loading = false;
-  setStatus('ready', backend === 'gpu' ? '就绪 · GPU' : '就绪 · CPU');
+  gpuBusyHint = false;
+  clearInterval(gpuBusyPoll);
+  setStatus(tightMem ? 'warn' : 'ready', backend === 'gpu' ? (tightMem ? '就绪 · GPU（显存偏紧）' : '就绪 · GPU') : '就绪 · CPU');
   renderBanner();
   syncComposer();
   $('#prompt').focus();
@@ -1013,6 +1156,8 @@ async function unloadModel() {
   busy = false;
   hasVision = false;
   backend = 'cpu';
+  tightMem = false;
+  releaseGpuLock();
   lastProgress = null;
   const dl = $('#obDl');
   if (dl) dl.hidden = true;
