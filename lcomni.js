@@ -629,12 +629,14 @@ async function loadModel(src, wantGpu) {
     const options = {
       n_ctx: settings.ctx,
       n_threads: threads,
-      // 128/512 是实测出来的：这两个值决定 compute buffer 有多大（batch 2048 /
-      // ubatch 512 时约 489 MB）。投影器一旦也放上 GPU，整机显存刚好被顶满，
-      // 驱动会把主模型的权重降级到慢速内存，纯文字预填充从 1.2 s 掉到 8 s、
-      // decode 从 63 掉到 19 tok/s。压到 128/512 后 text 1.2 s、看图 0.88 s。
-      n_batch: 512,
-      n_ubatch: 128,
+    // 这两个值决定 compute buffer 有多大（2048/512 时约 489 MB）。投影器一旦也
+    // 放上 GPU，整机显存刚好被顶满，驱动把主模型降级到慢速内存：纯文字预填充从
+    // 1.2 s 掉到 8.6 s、decode 从 63 掉到 19 tok/s。实测扫描（同 prompt 912 字）：
+    //   2048/512 → 8.6 s   2048/384 → 1.2 s   2048/256 → 1.1 s   512/128 → 1.3 s
+    // 512 就是悬崖，取 256 留一倍余量；n_batch 保持 2048，长文/大图不用多做几轮。
+    // ?nb=/?nub= 只是给现场调参和回归测试留的口子，默认值就是实测最优。
+    n_batch: Number(new URLSearchParams(location.search).get('nb')) || 2048,
+    n_ubatch: Number(new URLSearchParams(location.search).get('nub')) || 256,
       n_gpu_layers: gpu ? 99999 : 0,
       offload_kqv: gpu,
       mmproj_offload: gpu,
