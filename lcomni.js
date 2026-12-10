@@ -40,8 +40,7 @@ const theme = {
     const t = v === 'system' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : v;
     document.documentElement.dataset.theme = t;
     $('#themeColor').content = t === 'dark' ? '#0F1412' : '#F1F3EE';
-    renderSettings();
-    syncSettingsControls();
+    // 只换主题，不重绘设置面板：重绘会把用户还没点「应用」的其他选择一起清掉
   },
 };
 
@@ -70,8 +69,13 @@ let abortCtrl = null;
 
 let imageData = null;
 let imageURL = null;
+let imageBlob = null;
+let imageThumb = null;
 let imageName = '';
 const logLines = [];
+
+// 已发送图片的原始字节，重新生成时还要用；刷新后自然就没有了
+const imgStore = new Map();
 
 function log(...args) {
   const line = args.map(a => (typeof a === 'string' ? a : safeJSON(a))).join(' ');
@@ -107,15 +111,22 @@ function loadConvs() {
   if (!convs.find(c => c.id === currentId)) currentId = convs[0].id;
 }
 function persistConvs() {
+  const slim = strip => convs.slice(0, 40).map(c => ({
+    ...c,
+    items: c.items.map(it => (it.atts
+      ? { ...it, atts: it.atts.map(a => (strip ? { name: a.name } : { name: a.name, thumb: a.thumb })) }
+      : it)),
+  }));
   try {
-    // object URL 只在本次会话里有效，持久化时只留文件名，免得下次打开是张破图
-    const slim = convs.slice(0, 40).map(c => ({
-      ...c,
-      items: c.items.map(it => (it.atts ? { ...it, atts: it.atts.map(a => ({ name: a.name })) } : it)),
-    }));
-    localStorage.setItem('minicpm.convs', JSON.stringify(slim));
+    localStorage.setItem('minicpm.convs', JSON.stringify(slim(false)));
     localStorage.setItem('minicpm.current', currentId);
-  } catch { /* 配额满了就算了 */ }
+  } catch {
+    // 缩略图攒多了会撞上 5 MB 配额；退一步只存文字，好歹对话别丢
+    try {
+      localStorage.setItem('minicpm.convs', JSON.stringify(slim(true)));
+      localStorage.setItem('minicpm.current', currentId);
+    } catch { /* 还是不行就算了 */ }
+  }
 }
 const cur = () => convs.find(c => c.id === currentId) || convs[0];
 const isBlank = c => !c || c.items.length === 0;
@@ -133,6 +144,7 @@ function newConv({ silent } = {}) {
 function deleteConv(id) {
   const i = convs.findIndex(c => c.id === id);
   if (i < 0) return;
+  for (const it of convs[i].items) imgStore.delete(it.id);
   convs.splice(i, 1);
   if (!convs.length) newConv({ silent: true });
   if (currentId === id) currentId = convs[0].id;
@@ -298,7 +310,10 @@ function heroHTML() {
 
 function userHTML(it) {
   const atts = it.atts?.length
-    ? `<div class="attach-row">${it.atts.map(a => `<div class="thumb">${a.url ? `<img src="${esc(a.url)}" alt="${esc(a.name)}">` : icon('camera')}</div>`).join('')}</div>`
+    ? `<div class="attach-row">${it.atts.map(a => {
+      const src = a.thumb || a.url;
+      return `<div class="thumb">${src ? `<img src="${esc(src)}" alt="${esc(a.name)}">` : icon('camera')}</div>`;
+    }).join('')}</div>`
     : '';
   return `<div class="msg-user">${atts}${it.text ? `<div class="bubble">${esc(it.text)}</div>` : ''}</div>`;
 }
@@ -375,6 +390,9 @@ function renderBanner() {
 }
 
 // ---------- 图片 ----------
+// 三个变量分工：imageBlob 是原始字节（发送后气泡还要用），
+// imageData 是喂给模型的 ArrayBuffer，imageThumb 是一条很小的 dataURL，
+// 用来在重开页面后还能看到当时那张图（object URL 活不过刷新）。
 async function prepareImage(file) {
   const bitmap = await createImageBitmap(file);
   const maxSide = settings.imageSize;
@@ -388,18 +406,33 @@ async function prepareImage(file) {
     canvas.getContext('2d').drawImage(bitmap, 0, 0, w, h);
     blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
   }
+  imageThumb = makeThumb(bitmap);
   bitmap.close();
   if (imageURL) URL.revokeObjectURL(imageURL);
   imageURL = URL.createObjectURL(blob);
+  imageBlob = blob;
   imageData = await blob.arrayBuffer();
   imageName = file.name || '图片';
   syncComposer();
+}
+
+// 96 px 的 JPEG，一张 3~6 KB，存进 localStorage 也不心疼
+function makeThumb(bitmap) {
+  const s = Math.min(1, 96 / Math.max(bitmap.width, bitmap.height));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(bitmap.width * s));
+  c.height = Math.max(1, Math.round(bitmap.height * s));
+  const g = c.getContext('2d');
+  g.drawImage(bitmap, 0, 0, c.width, c.height);
+  try { return c.toDataURL('image/jpeg', 0.72); } catch { return null; }
 }
 
 function dropImage() {
   if (imageURL) URL.revokeObjectURL(imageURL);
   imageURL = null;
   imageData = null;
+  imageBlob = null;
+  imageThumb = null;
   imageName = '';
   $('#file').value = '';
   syncComposer();
@@ -650,8 +683,10 @@ async function send() {
   if (!text && !imageData) return;
 
   const userText = text || '请描述这张图片。';
-  const imgURL = imageURL;
   const imgData = imageData;
+  const imgBlob = imageBlob;
+  const imgThumb = imageThumb;
+  const imgName = imageName || '图片';
 
   const c = cur();
   if (c.title === '新对话') c.title = userText.slice(0, 24) || '看图对话';
@@ -659,7 +694,23 @@ async function send() {
   input.value = '';
   dropImage();
 
-  c.items.push({ type: 'user', id: uid('it'), at: Date.now(), text: userText, atts: imgURL ? [{ name: imageName || '图片', url: imgURL }] : undefined });
+  const userItem = {
+    type: 'user', id: uid('it'), at: Date.now(), text: userText,
+    // 重新生成时要回到这条提问之前，历史对齐到这里
+    histBefore: (c.history || []).length,
+  };
+  if (imgData) {
+    // 输入框那个 object URL 刚被 revoke 了，气泡必须用自己的一份
+    userItem.atts = [{
+      name: imgName,
+      url: imgBlob ? URL.createObjectURL(imgBlob) : undefined,
+      thumb: imgThumb || undefined,
+    }];
+    imgStore.set(userItem.id, { blob: imgBlob, data: imgData });
+    if (imgStore.size > 12) imgStore.delete(imgStore.keys().next().value);
+  }
+
+  c.items.push(userItem);
   const out = { type: 'ai', id: uid('it'), at: Date.now(), text: '', streaming: true };
   c.items.push(out);
   c.at = Date.now();
@@ -756,19 +807,42 @@ function pushHistory(c, userText, answer, withImage) {
 }
 
 function regen(id) {
-  if (!ready || busy) return;
+  if (busy) return;
+  if (!ready) { toast('先加载模型，才能重新生成'); return; }
   const c = cur();
   const i = c.items.findIndex(it => it.id === id);
   if (i < 0) return;
-  // 去掉这一条和它后面的一切，再用最后一条用户消息重发
-  c.items.splice(i);
-  const lastUser = [...c.items].reverse().find(it => it.type === 'user');
-  if (!lastUser) { renderAll(); return; }
-  c.items.splice(c.items.indexOf(lastUser));
-  $('#prompt').value = lastUser.text === '请描述这张图片。' ? '' : lastUser.text;
-  syncComposer();
+  // 往回找这条回答对应的提问
+  let u = -1;
+  for (let j = i - 1; j >= 0; j--) if (c.items[j].type === 'user') { u = j; break; }
+  if (u < 0) return;
+
+  const item = c.items[u];
+  const kept = imgStore.get(item.id);
+  const hadImage = !!item.atts?.length;
+
+  // 回到提问之前：问答一起丢掉，历史也截回那个位置
+  c.items.splice(u);
+  c.history = (c.history || []).slice(0, item.histBefore ?? Math.max(0, c.history.length - 2));
+
+  if (hadImage && !kept) {
+    // 刷新之后原始字节就不在内存里了，只能请用户重新附上
+    $('#prompt').value = item.text === '请描述这张图片。' ? '' : item.text;
+    renderAll();
+    syncComposer();
+    toast('这张图的原始数据已过期，请重新附一张再发');
+    return;
+  }
+
+  imageData = kept ? kept.data : null;
+  imageBlob = kept ? kept.blob : null;
+  imageThumb = item.atts?.[0]?.thumb || null;
+  imageName = item.atts?.[0]?.name || '';
+  imageURL = kept?.blob ? URL.createObjectURL(kept.blob) : null;
+  $('#prompt').value = item.text === '请描述这张图片。' ? '' : item.text;
   renderAll();
-  toast('已回到上一条问题，回车重发');
+  syncComposer();
+  send();
 }
 
 // ---------- Toast ----------
@@ -818,7 +892,7 @@ function generalTab(t) {
     <h3>外观</h3>
     <div class="row"><div><b>主题</b><small>跟随系统，或手动锁定浅色 / 深色</small></div>
       <div class="ctrl"><select id="setTheme">
-        <option value="system"${t === 'system' ? '' : ''}>跟随系统</option>
+        <option value="system"${t === 'system' ? ' selected' : ''}>跟随系统</option>
         <option value="light">浅色</option>
         <option value="dark">深色</option>
       </select></div></div>
@@ -921,17 +995,36 @@ async function applySettings() {
   location.reload();
 }
 
+// 缓存里的权重删掉了，但已经加载进 WASM 内存的那一份不会自己消失，
+// 不显式卸载的话清完还能接着聊，看起来就像没清掉。
+async function unloadModel() {
+  if (busy) { try { abortCtrl?.abort(); } catch { } }
+  const m = model;
+  model = null;
+  ready = false;
+  busy = false;
+  hasVision = false;
+  backend = 'cpu';
+  lastProgress = null;
+  const dl = $('#obDl');
+  if (dl) dl.hidden = true;
+  if (m) { try { await m.exit(); } catch { } }
+  setStatus('idle', '未加载');
+  renderAll();
+}
+
 async function clearCache() {
+  if (loading) { toast('正在加载或下载模型，等它完成再清除'); return; }
   try {
     const mgr = window.__cacheManager;
     const list = mgr ? await mgr.modelManager.getModels() : [];
     if (!list.length) { toast('当前没有缓存的模型'); return; }
     const mb = list.reduce((n, m) => n + Math.max(0, m.size), 0) / 1e6;
-    if (!confirm(`确定清除已下载的 ${mb.toFixed(0)} MB 模型？下次打开需要重新下载。`)) return;
+    if (!confirm(`确定清除已下载的 ${mb.toFixed(0)} MB 模型？清除后当前对话不能继续，需要重新下载。`)) return;
     for (const m of list) await m.remove();
-    toast('已清除，刷新后需要重新下载');
+    await unloadModel();
+    toast('已清除并卸载，再对话需要重新下载');
     loadCacheInfo();
-    renderBanner();
   } catch (e) {
     toast(`清除失败：${e.message || e}`);
   }
@@ -1064,13 +1157,14 @@ document.addEventListener('keydown', e => {
   const g = await detectGpu().catch(() => ({ ok: false, reason: '探测失败' }));
   $('#obDevice').textContent = g.ok ? `显卡：${g.name} · 会用 WebGPU` : `没有可用的 WebGPU（${g.reason}）· 用 CPU 兜底`;
 
+  let cachedMb = 0;
   try {
     const mgr = new Wllama({ default: wasmUrl }, { logger: { log: () => { }, debug: () => { }, warn: () => { }, error: () => { } } });
     window.__cacheManager = mgr;
     const list = await mgr.modelManager.getModels();
     if (list.length) {
-      const mb = list.reduce((n, m) => n + Math.max(0, m.size), 0) / 1e6;
-      $('#btnStart').textContent = `开始使用（已缓存 ${mb.toFixed(0)} MB）`;
+      cachedMb = list.reduce((n, m) => n + Math.max(0, m.size), 0) / 1e6;
+      $('#btnStart').textContent = `开始使用（已缓存 ${cachedMb.toFixed(0)} MB）`;
       $('#obHint').textContent = '模型已经在浏览器里了，点开始就直接加载。';
       // 已经缓存过，就不必看首屏，直接进对话
       $('#gate').hidden = true;
@@ -1080,7 +1174,8 @@ document.addEventListener('keydown', e => {
   } catch { /* ignore */ }
 
   const local = await localModels().catch(() => null);
-  if (local) {
+  // 已经有缓存时别用本地权重把它盖掉，不然按钮上的缓存大小会莫名其妙消失
+  if (local && !cachedMb) {
     $('#btnStart').textContent = '开始使用（本地模型）';
     $('#obHint').textContent = '检测到 /models 里的本地权重，不下载。';
   }
