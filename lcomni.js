@@ -536,7 +536,9 @@ async function detectGpu() {
 // 一个标签页持有 GPU 模型，后来者先提示，等前一个关掉或卸载再加载。
 // 用 Web Locks 而不是 localStorage 心跳：锁由浏览器托管，页面崩了也会自动释放。
 const GPU_LOCK = 'minicpm-v-gpu-model';
-const GUARD_MS = 2500;
+// 首字自检阈值。?guardms=<n> 只是给回归测试用的口子（故意调低可以强制走降级分支），
+// 正常情况用默认 2.5 s。
+const GUARD_MS = Number(new URLSearchParams(location.search).get('guardms')) || 2500;
 const urlParam = k => new URLSearchParams(location.search).get(k);
 let gpuLockHeld = false;
 let gpuLockRelease = null;

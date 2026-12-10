@@ -10,7 +10,7 @@ const asset = (p) => new URL(p, import.meta.url).href;
 const params = new URLSearchParams(location.search);
 
 // 换 wasm 构建时必须跟着加一，否则浏览器/CDN 会拿旧的那份（路径没变就等于没换）
-const BUILD = 'f16dot';
+const BUILD = 'f16dot2';
 const versioned = (p) => `${asset(p)}?b=${BUILD}`;
 
 const stored = localStorage.getItem('wllama.engine');
