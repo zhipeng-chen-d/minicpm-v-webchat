@@ -20,6 +20,8 @@ export const ENGINE =
 const VENDORS = {
   omni: {
     label: 'omni',
+    title: 'llama.cpp-omni 构建',
+    note: 'Gated Delta Net 融合、WebGPU 视觉算子、bf16 matmul 都已合入',
     module: './vendor-omni/wllama.js',
     wasm: './vendor-omni/wllama.wasm',
     compatWasm: './vendor-omni/compat.wasm',
@@ -27,6 +29,8 @@ const VENDORS = {
   },
   upstream: {
     label: 'wllama 3.13',
+    title: 'wllama 3.13.0',
+    note: '上游发布的构建，用来对照性能和正确性',
     module: './vendor/wllama.js',
     wasm: './vendor/wllama.wasm',
     compatWasm: './vendor/compat.wasm',
@@ -37,6 +41,10 @@ const VENDORS = {
 const vendor = VENDORS[ENGINE];
 
 export const ENGINE_LABEL = vendor.label;
+export const ENGINE_TITLE = vendor.title;
+export const ENGINE_NOTE = vendor.note;
+// 换构建时给用户看的说法：不是让他们改 engine.js，而是在网址上加参数
+export const ENGINE_OTHER = ENGINE === 'omni' ? 'upstream' : 'omni';
 export const wasmUrl = versioned(vendor.wasm);
 export const compatResources = {
   wasm: versioned(vendor.compatWasm),

@@ -7,7 +7,7 @@
 // 本地开发时如果同目录有 /models/*.gguf，就直接用本地文件。
 // 带版本号是为了让 engine.js 也跟着更新：路径不变的话它会命中 HTTP 缓存，
 // 那样 wasm 的 b= 参数也就一起停在旧版本上。
-import { Wllama, ENGINE, ENGINE_LABEL, wasmUrl, compatResources } from './engine.js?v=4';
+import { Wllama, ENGINE, ENGINE_LABEL, ENGINE_TITLE, ENGINE_NOTE, ENGINE_OTHER, wasmUrl, compatResources } from './engine.js?v=5';
 
 const asset = p => new URL(p, import.meta.url).href;
 const $ = s => document.querySelector(s);
@@ -70,7 +70,9 @@ let hasVision = false;
 let abortCtrl = null;
 
 let imageData = null;
-let imageURL = null;
+let imageURL = null;      // 缩到模型尺寸的那份，喂模型、也给输入框的小缩略图用
+let imageFull = null;     // 原图的 object URL，只用来显示，避免气泡里看到被压糊的图
+let imageFullBlob = null;
 let imageBlob = null;
 let imageThumb = null;
 let imageName = '';
@@ -149,7 +151,24 @@ const cur = () => convs.find(c => c.id === currentId) || convs[0];
 const isBlank = c => !c || c.items.length === 0;
 const closeDrawer = () => $('#app').classList.remove('nav-open');
 
+// 只有当前对话的气泡需要活着的 object URL（原图、喂模型那份）。
+// 其余对话切走时把它们 revoke 掉：一张 4K 原图就是几十 MB，攒几条就把内存吃没了。
+// 切回来会回退到 thumb（384 px，够看），需要原图只能重新附图。
+function releaseAttURLs(keepConvId) {
+  for (const c of convs) {
+    if (c.id === keepConvId) continue;
+    for (const it of c.items) {
+      for (const a of it.atts || []) {
+        if (a.url && a.url.startsWith('blob:')) URL.revokeObjectURL(a.url);
+        if (a.full && a.full.startsWith('blob:')) URL.revokeObjectURL(a.full);
+        delete a.url; delete a.full;
+      }
+    }
+  }
+}
+
 function newConv({ silent } = {}) {
+  releaseAttURLs(null);
   const c = { id: uid('c'), title: '新对话', at: Date.now(), items: [], history: [] };
   convs.unshift(c);
   currentId = c.id;
@@ -161,7 +180,13 @@ function newConv({ silent } = {}) {
 function deleteConv(id) {
   const i = convs.findIndex(c => c.id === id);
   if (i < 0) return;
-  for (const it of convs[i].items) imgStore.delete(it.id);
+  for (const it of convs[i].items) {
+    imgStore.delete(it.id);
+    for (const a of it.atts || []) {
+      if (a.url && a.url.startsWith('blob:')) URL.revokeObjectURL(a.url);
+      if (a.full && a.full.startsWith('blob:')) URL.revokeObjectURL(a.full);
+    }
+  }
   convs.splice(i, 1);
   if (!convs.length) newConv({ silent: true });
   if (currentId === id) currentId = convs[0].id;
@@ -328,8 +353,9 @@ function heroHTML() {
 function userHTML(it) {
   const atts = it.atts?.length
     ? `<div class="attach-row">${it.atts.map(a => {
-      const src = a.thumb || a.url;
-      return `<div class="thumb">${src ? `<img src="${esc(src)}" alt="${esc(a.name)}">` : icon('camera')}</div>`;
+      // 优先原图，其次喂模型那份，最后才是刷新后仅剩的缩略图
+      const src = a.full || a.url || a.thumb;
+      return `<button type="button" class="thumb" data-action="zoom-image" aria-label="查看大图">${src ? `<img src="${esc(src)}" alt="${esc(a.name)}" loading="lazy">` : icon('camera')}</button>`;
     }).join('')}</div>`
     : '';
   return `<div class="msg-user">${atts}${it.text ? `<div class="bubble">${esc(it.text)}</div>` : ''}</div>`;
@@ -358,7 +384,13 @@ function renderThread({ stick = false } = {}) {
   $('#head').classList.toggle('scrolled', $('#scroll').scrollTop > 4);
 }
 
-function scrollToEnd() { const s = $('#scroll'); s.scrollTop = s.scrollHeight; }
+// 用户往上翻着看的时候别硬把他拽回底部：只有本来就贴着底才继续跟随
+let followBottom = true;
+function scrollToEnd(force = false) {
+  if (!force && !followBottom) return;
+  const s = $('#scroll');
+  s.scrollTop = s.scrollHeight;
+}
 
 function renderAll() {
   renderNav();
@@ -413,12 +445,16 @@ function renderBanner() {
 }
 
 // ---------- 图片 ----------
-// 三个变量分工：imageBlob 是原始字节（发送后气泡还要用），
-// imageData 是喂给模型的 ArrayBuffer，imageThumb 是一条很小的 dataURL，
-// 用来在重开页面后还能看到当时那张图（object URL 活不过刷新）。
+// 四个变量分工：
+//   imageBlob     缩到 imageSize 的那份，实际喂给模型
+//   imageData     上面那份的 ArrayBuffer
+//   imageFull     原图的 object URL —— 气泡里显示原图，不然 448 px 的版本放大后很糊
+//   imageThumb    一条小 dataURL，刷新后 object URL 就没了，靠它回退
 async function prepareImage(file) {
   const bitmap = await createImageBitmap(file);
-  const maxSide = settings.imageSize;
+  // 「保持原图」也不能真的原样喂：手机照片动辄 4000 px，视觉编码器会切出上百片，
+  // 显存直接顶满。2048 已经比模型需要的多得多，留着当硬上限。
+  const maxSide = settings.imageSize || 2048;
   const scale = maxSide ? Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height)) : 1;
   const w = Math.max(1, Math.round(bitmap.width * scale));
   const h = Math.max(1, Math.round(bitmap.height * scale));
@@ -432,27 +468,34 @@ async function prepareImage(file) {
   imageThumb = makeThumb(bitmap);
   bitmap.close();
   if (imageURL) URL.revokeObjectURL(imageURL);
+  if (imageFull) URL.revokeObjectURL(imageFull);
   imageURL = URL.createObjectURL(blob);
+  imageFullBlob = file;
+  imageFull = URL.createObjectURL(file);
   imageBlob = blob;
   imageData = await blob.arrayBuffer();
   imageName = file.name || '图片';
   syncComposer();
 }
 
-// 96 px 的 JPEG，一张 3~6 KB，存进 localStorage 也不心疼
+// 气泡里 132 px 宽，384 px 的长边留足高 DPI 余量；再大就开始心疼 localStorage 了
 function makeThumb(bitmap) {
-  const s = Math.min(1, 96 / Math.max(bitmap.width, bitmap.height));
+  const s = Math.min(1, 384 / Math.max(bitmap.width, bitmap.height));
   const c = document.createElement('canvas');
   c.width = Math.max(1, Math.round(bitmap.width * s));
   c.height = Math.max(1, Math.round(bitmap.height * s));
   const g = c.getContext('2d');
+  g.imageSmoothingQuality = 'high';
   g.drawImage(bitmap, 0, 0, c.width, c.height);
-  try { return c.toDataURL('image/jpeg', 0.72); } catch { return null; }
+  try { return c.toDataURL('image/jpeg', 0.82); } catch { return null; }
 }
 
 function dropImage() {
   if (imageURL) URL.revokeObjectURL(imageURL);
+  if (imageFull) URL.revokeObjectURL(imageFull);
   imageURL = null;
+  imageFull = null;
+  imageFullBlob = null;
   imageData = null;
   imageBlob = null;
   imageThumb = null;
@@ -917,6 +960,7 @@ async function send() {
   const userText = text || '请描述这张图片。';
   const imgData = imageData;
   const imgBlob = imageBlob;
+  const imgFullBlob = imageFullBlob;
   const imgThumb = imageThumb;
   const imgName = imageName || '图片';
 
@@ -935,10 +979,12 @@ async function send() {
     // 输入框那个 object URL 刚被 revoke 了，气泡必须用自己的一份
     userItem.atts = [{
       name: imgName,
+      // url 给「喂模型的那份」用（重新生成时也要这个），full 是原图，只用于显示
       url: imgBlob ? URL.createObjectURL(imgBlob) : undefined,
+      full: imgFullBlob ? URL.createObjectURL(imgFullBlob) : undefined,
       thumb: imgThumb || undefined,
     }];
-    imgStore.set(userItem.id, { blob: imgBlob, data: imgData });
+    imgStore.set(userItem.id, { blob: imgBlob, data: imgData, full: imgFullBlob });
     if (imgStore.size > 12) imgStore.delete(imgStore.keys().next().value);
   }
 
@@ -948,7 +994,7 @@ async function send() {
   c.at = Date.now();
   persistConvs();
   renderAll();
-  scrollToEnd();
+  scrollToEnd(true); // 刚发出去的内容一定要看到
 
   busy = true;
   syncComposer();
@@ -1078,6 +1124,8 @@ function regen(id) {
 
   imageData = kept ? kept.data : null;
   imageBlob = kept ? kept.blob : null;
+  imageFullBlob = kept?.full || null;
+  imageFull = kept?.full ? URL.createObjectURL(kept.full) : null;
   imageThumb = item.atts?.[0]?.thumb || null;
   imageName = item.atts?.[0]?.name || '';
   imageURL = kept?.blob ? URL.createObjectURL(kept.blob) : null;
@@ -1085,6 +1133,37 @@ function regen(id) {
   renderAll();
   syncComposer();
   send();
+}
+
+// ---------- 看大图 ----------
+// 气泡里只有 132 px 宽，看图得能放大。点背景或按 Esc 关掉。
+function openLightbox(src) {
+  if (!src) return;
+  const box = $('#lightbox');
+  if (!box) return;
+  const img = box.querySelector('img');
+  img.src = src;
+  img.alt = '大图';
+  box.hidden = false;
+  document.body.classList.add('lightbox-open');
+  // 点图片以外的地方（黑色背景）就关掉，符合大多数看图工具的习惯
+  box.onclick = e => { if (e.target === box) closeLightbox(); };
+  // 有机会就再取一次原图：object URL 是原图，dataURL 是刷新后的缩略图，
+  // 尺寸差一截时提示一下，免得以为还是糊的
+  img.decode?.().then(() => {
+    // 连点两张图时，慢的那个 decode 别把状态盖回去
+    if (img.src !== src && img.src !== new URL(src, location.href).href) return;
+    box.classList.toggle('is-thumb', img.naturalWidth > 0 && img.naturalWidth <= 384);
+  }).catch(() => {});
+}
+
+function closeLightbox() {
+  const box = $('#lightbox');
+  if (!box || box.hidden) return;
+  box.hidden = true;
+  box.classList.remove('is-thumb');
+  box.querySelector('img').src = '';
+  document.body.classList.remove('lightbox-open');
 }
 
 // ---------- Toast ----------
@@ -1160,19 +1239,21 @@ function inferTab() {
         ${[2048, 4096, 8192].map(n => `<option value="${n}">${n} token</option>`).join('')}
       </select></div></div>
     <h3>图片</h3>
-    <div class="row"><div><b>图片最长边</b><small>越小越快，448 一般够看清单据</small></div>
+    <div class="row"><div><b>图片最长边</b><small>越小越快，448 一般够看清单据；气泡里显示的一直是原图</small></div>
       <div class="ctrl"><select id="setImgSize">
         <option value="448">448 px（推荐）</option>
         <option value="896">896 px（更清晰、更慢）</option>
-        <option value="0">保持原图</option>
+        <option value="0">保持原图（上限 2048 px）</option>
       </select></div></div>
     <h3>输出</h3>
     <div class="row"><div><b>最多输出 token</b><small>回答的上限，超了会截断</small></div>
       <div class="ctrl"><input id="setMaxTok" type="number" min="32" max="2048" step="32"></div></div>
     <h3>引擎</h3>
-    <div class="row"><div><b>推理引擎</b><small>${esc(ENGINE_LABEL)}（在 engine.js 里按 ?engine= 切换）</small></div>
-      <div class="ctrl"><span class="pill">${esc(ENGINE)}</span></div></div>
-    <div class="row"><div><b>应用</b><small>保存后重新加载页面</small></div>
+    <div class="row"><div><b>推理引擎</b><small>${esc(ENGINE_TITLE)} —— 融合 Gated Delta Net 与 WebGPU 视觉算子，比上游构建起字更快</small></div>
+      <div class="ctrl"><span class="pill">${esc(ENGINE_LABEL)}</span></div></div>
+    <div class="row"><div><b>换一套构建</b><small>在网址后面加上 <code>?engine=${esc(ENGINE_OTHER)}</code> 再打开即可，两套跑的是同一个模型</small></div>
+      <div class="ctrl"><button class="btn" data-action="switch-engine">换到 ${esc(ENGINE_OTHER)}</button></div></div>
+    <div class="row"><div><b>应用</b><small>改完上面的设置后重新加载页面</small></div>
       <div class="ctrl"><button class="btn primary" data-action="apply-settings">应用并重新加载</button></div></div>`;
 }
 
@@ -1189,7 +1270,7 @@ function aboutTab() {
     <h3>模型</h3>
     <div class="row"><div><b>MiniCPM-V 4.7 1B</b><small>Q4_K_M 量化，约 641 MB；视觉投影 mmproj 约 1059 MB</small></div></div>
     <h3>引擎</h3>
-    <div class="row"><div><b>${esc(ENGINE_LABEL)}</b><small>llama.cpp 的 WebGPU 构建，跑在 WASM + WebGPU 上</small></div></div>
+    <div class="row"><div><b>${esc(ENGINE_TITLE)}</b><small>${esc(ENGINE_NOTE)}。跑在 WASM + WebGPU 上，模型和图片都不出这台设备</small></div></div>
     <h3>隐私</h3>
     <div class="row"><div><b>只在这台设备上处理</b><small>图片和文字不会离开浏览器。首次下载模型需要联网，之后断网也能用。</small></div></div>`;
 }
@@ -1208,7 +1289,16 @@ function syncSettingsControls() {
   if ($('#setTheme')) $('#setTheme').value = t;
   if ($('#setSource')) $('#setSource').value = settings.source;
   if ($('#setBackend')) $('#setBackend').value = settings.backend;
-  if ($('#setCtx')) $('#setCtx').value = String(settings.ctx);
+  // 旧版本存下的值可能不在选项里（比如 3072）。直接赋 value 会变成空选中，
+  // 页面显示 2048 而实际还是 3072，一「应用」就静默改掉用户原本的设置。
+  if ($('#setCtx')) {
+    const sel = $('#setCtx');
+    const want = String(settings.ctx);
+    if (![...sel.options].some(o => o.value === want)) {
+      sel.insertAdjacentHTML('beforeend', `<option value="${want}">${esc(want)} token（当前）</option>`);
+    }
+    sel.value = want;
+  }
   if ($('#setImgSize')) $('#setImgSize').value = String(settings.imageSize);
   if ($('#setMaxTok')) $('#setMaxTok').value = settings.maxTokens;
 }
@@ -1318,7 +1408,7 @@ document.addEventListener('click', e => {
       break;
     }
     case 'new-task': newConv(); closeSettings(); closeDrawer(); break;
-    case 'open-task': currentId = id; renderAll(); persistConvs(); closeSettings(); closeDrawer(); break;
+    case 'open-task': currentId = id; releaseAttURLs(id); renderAll(); persistConvs(); closeSettings(); closeDrawer(); break;
     case 'del-task': {
       const c = convs.find(x => x.id === id);
       if (c && !confirm(`删除「${c.title}」？`)) return;
@@ -1331,6 +1421,8 @@ document.addEventListener('click', e => {
       $('#prompt').focus();
       break;
     case 'drop-image': dropImage(); break;
+    case 'zoom-image': openLightbox(btn.querySelector('img')?.src || ''); break;
+    case 'close-lightbox': closeLightbox(); break;
     case 'copy-msg': {
       const it = cur().items.find(x => x.id === id);
       if (it) navigator.clipboard?.writeText(it.text || '').then(() => toast('已复制'));
@@ -1348,6 +1440,14 @@ document.addEventListener('click', e => {
     case 'close-settings': closeSettings(); break;
     case 'set-tab': settingsTab = btn.dataset.tab; renderSettings(); syncSettingsControls(); loadCacheInfo(); break;
     case 'apply-settings': applySettings(); break;
+    case 'switch-engine': {
+      // 写进 localStorage，engine.js 读它；再加 URL 参数保证立刻生效
+      localStorage.setItem('wllama.engine', ENGINE_OTHER);
+      const u = new URL(location.href);
+      u.searchParams.set('engine', ENGINE_OTHER);
+      location.href = u.toString();
+      break;
+    }
     case 'clear-cache': clearCache(); break;
     case 'toast-act': $('#toast')._action?.(); hideToast(); break;
   }
@@ -1393,15 +1493,20 @@ $('#headTitle').addEventListener('click', () => {
 });
 
 $('#scroll').addEventListener('scroll', () => {
-  $('#head').classList.toggle('scrolled', $('#scroll').scrollTop > 4);
+  const s = $('#scroll');
+  // 离底部 80 px 以内就算「还在跟随」，轻微抖动不会把跟随关掉
+  followBottom = s.scrollHeight - s.scrollTop - s.clientHeight < 80;
+  $('#head').classList.toggle('scrolled', s.scrollTop > 4);
 });
 
 // 拖图片进来
 document.addEventListener('dragover', e => { if (e.dataTransfer?.types.includes('Files')) e.preventDefault(); });
 document.addEventListener('drop', async e => {
-  const f = [...(e.dataTransfer?.files || [])].find(x => x.type.startsWith('image/'));
-  if (!f) return;
+  // 拖进非图片文件时也要拦下来：不拦的话浏览器会直接导航到那个文件，对话就没了
+  if (!e.dataTransfer?.types.includes('Files')) return;
   e.preventDefault();
+  const f = [...(e.dataTransfer.files || [])].find(x => x.type.startsWith('image/'));
+  if (!f) { toast('只支持拖入 PNG / JPEG / WebP 图片'); return; }
   try { await prepareImage(f); } catch { toast('图片读取失败'); }
 });
 
@@ -1411,7 +1516,8 @@ document.addEventListener('keydown', e => {
   if (mod && e.key.toLowerCase() === 'n') { e.preventDefault(); newConv(); }
   else if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#search').focus(); }
   else if (e.key === 'Escape') {
-    if (!$('#settings').hidden) closeSettings();
+    if ($('#lightbox') && !$('#lightbox').hidden) closeLightbox();
+    else if (!$('#settings').hidden) closeSettings();
     else if (busy) abortCtrl?.abort();
   }
 });

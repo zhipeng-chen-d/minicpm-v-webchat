@@ -136,6 +136,14 @@
 
 <div class="toast" id="toast" role="status" hidden></div>
 
-<script type="module" src="./lcomni.js?v=24"></script>
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="查看大图" hidden>
+  <button type="button" class="lb-close" data-action="close-lightbox" aria-label="关闭">
+    <svg aria-hidden="true"><use href="#i-close"/></svg>
+  </button>
+  <img alt="" />
+  <p class="lb-note">这张图是刷新后剩下的缩略图，原始图片没有保存在本地</p>
+</div>
+
+<script type="module" src="./lcomni.js?v=26"></script>
 </body>
 </html>
