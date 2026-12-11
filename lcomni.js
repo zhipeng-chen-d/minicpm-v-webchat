@@ -943,7 +943,9 @@ async function loadModel(src, wantGpu) {
     checkpoint_min_step: urlParam('cms') !== null ? Number(urlParam('cms')) : 0,
       n_gpu_layers: gpu ? 99999 : 0,
       offload_kqv: gpu,
-      mmproj_offload: gpu,
+      // ?mmproj=cpu 是给「投影器落在 CPU 还是显卡」做对照用的口子（和 ?nb=/?nub= 同类）。
+      // 默认跟随 gpu；实测 1024×1024 看图首字要 4.9 s，需要分辨是否与这条路径有关。
+      mmproj_offload: urlParam('mmproj') === 'cpu' ? false : gpu,
       jinja: true,
       reasoning: false,
       log_level: 2,
