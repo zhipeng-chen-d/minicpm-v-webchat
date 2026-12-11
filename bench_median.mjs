@@ -91,6 +91,15 @@ async function waitFor(page, expr, ms, label) {
   );
   await page.send('Runtime.enable');
 
+  // MM 可指定图片长边设置（0/448/896）。设置存在 localStorage，所以在导航到正式 URL
+  // 之前先落到同源页面上写进去，再导航过去——否则会读到默认值。
+  if (process.env.MM !== undefined) {
+    await page.send('Page.enable');
+    await page.eval(`localStorage.setItem('wllama.imageSize', ${JSON.stringify(process.env.MM)})`);
+    await page.send('Page.navigate', { url: `${APP}/?nb=2048&nub=256${EXTRA}` });
+    await sleep(1200);
+  }
+
   await waitFor(page, `!!document.querySelector('#btnStart')`, 30000, '#btnStart');
   const loadStart = Date.now();
   await page.eval(`document.querySelector('#btnStart').click()`);

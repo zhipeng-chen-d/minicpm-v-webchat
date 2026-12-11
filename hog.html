@@ -1,0 +1,174 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>GPU 干扰探针</title></head>
+<body>
+<!--
+  诊断页：用来看「另一个标签页到底靠什么拖慢主应用」。
+  ?mode=alloc&mb=489  只占显存，不干任何计算（写完就闲置）
+  ?mode=compute       持续跑计算着色器，把 GPU 算力打满（默认不占额外显存）
+  ?mode=compute&mb=489  既占显存又占算力（接近「另一个页面也在跑推理」）
+
+  状态在 window.__hog 上：{ mode, ready, err, allocatedMB, iters }
+  这个页面存在的意义是把「显存占用」和「算力争抢」两种代价分开——早先报告的
+  8.42 s 一直没分清是哪一种。
+-->
+<div id="hud">初始化…</div>
+<script type="module">
+const q = new URLSearchParams(location.search);
+const mode = q.get('mode') || 'alloc';
+const mb = Number(q.get('mb') || 489);
+
+const st = { mode, mb, ready: false, err: null, allocatedMB: 0, iters: 0 };
+window.__hog = st;
+
+const hud = document.getElementById('hud');
+const show = () => { hud.textContent = `${st.mode} · 显存 ${st.allocatedMB} MB · 计算 ${st.iters} 轮${st.err ? ' · 错误 ' + st.err : ''}`; };
+
+try {
+  const ad = await navigator.gpu.requestAdapter();
+  if (!ad) throw new Error('没有可用的 WebGPU adapter');
+  const dev = await ad.requestDevice();
+  st.device = dev;
+  dev.addEventListener('uncapturederror', (e) => { st.err = String(e.error?.message || e.error); show(); });
+
+  const wantAlloc = mode === 'alloc' || mb > 0;
+  const wantCompute = mode === 'compute';
+
+  // ---- 占显存：每块 48 MB，写满，写完就闲置 ----
+  if (wantAlloc) {
+    const BLOCK = 48 * 1024 * 1024;
+    const n = Math.max(1, Math.round(mb / 48));
+    const chunk = new Uint8Array(16 * 1024 * 1024);
+    const bufs = [];
+    for (let i = 0; i < n; i++) {
+      const b = dev.createBuffer({ size: BLOCK, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      for (let off = 0; off < BLOCK; off += chunk.length) {
+        const len = Math.min(chunk.length, BLOCK - off);
+        dev.queue.writeBuffer(b, off, chunk, 0, len);
+      }
+      bufs.push(b);
+    }
+    await dev.queue.onSubmittedWorkDone();
+    st.bufs = bufs;
+    st.allocatedMB = n * 48;
+  }
+
+  // ---- 占算力：长依赖链 FMA，持续派发 ----
+  if (wantCompute) {
+    const N = 1 << 20; // 1M 个 f32
+    const data = dev.createBuffer({ size: N * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    dev.queue.writeBuffer(data, 0, new Float32Array(N).fill(0.5));
+
+    const code = `
+      @group(0) @binding(0) var<storage, read_write> data: array<f32>;
+      @compute @workgroup_size(256)
+      fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+        let i = gid.x;
+        var x = data[i];
+        // 串行依赖链：不让编译器把它并行化/消除
+        for (var k = 0u; k < 4096u; k = k + 1u) {
+          x = fma(x, 1.0000001, 0.0000001);
+        }
+        data[i] = x;
+      }`;
+    const mod = dev.createShaderModule({ code });
+    const pipe = dev.createComputePipeline({ layout: 'auto', compute: { module: mod, entryPoint: 'main' } });
+    const bg = dev.createBindGroup({
+      layout: pipe.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: data } }],
+    });
+
+    const submitOne = () => {
+      const enc = dev.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, bg);
+      pass.dispatchWorkgroups(N / 256);
+      pass.end();
+      dev.queue.submit([enc.finish()]);
+    };
+
+    // 持续压满：不等上一批结束就继续派发，队列自然堆积
+    const spin = () => {
+      for (let i = 0; i < 4; i++) submitOne();
+      st.iters += 4;
+      if (st.iters % 20 === 0) show();
+      requestAnimationFrame(spin);
+    };
+    spin();
+  }
+
+  // ---- 占带宽：反复扫大数组，逼近真实推理的「权重带宽」争抢 ----
+  // 这一步是必须的：上面 FMA 是计算受限、几乎不碰内存，而真实推理每 token 要扫几 GB
+  // 权重，代价主要在显存带宽而不是 ALU。
+  if (mode === 'bandwidth') {
+    const TOTAL_MB = Number(q.get('bwmb') || 512);
+    // 单块不能超过 256 MB（默认 maxBufferSize），所以切块，每轮扫一块
+    const CHUNK_MB = 128;
+    const BLK = CHUNK_MB * 1024 * 1024 / 4;          // 每块 f32 个数
+    const RUN = BLK / 64;
+    const nbuf = Math.max(1, Math.round(TOTAL_MB / CHUNK_MB));
+    const chunkF = new Float32Array(4 * 1024 * 1024 / 4).fill(0.25);
+
+    const bufs = [];
+    for (let b = 0; b < nbuf; b++) {
+      const buf = dev.createBuffer({ size: BLK * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      for (let off = 0; off < BLK * 4; off += chunkF.byteLength) {
+        const len = Math.min(chunkF.byteLength, BLK * 4 - off);
+        dev.queue.writeBuffer(buf, off, chunkF.buffer, 0, len);
+      }
+      bufs.push(buf);
+    }
+    await dev.queue.onSubmittedWorkDone();
+
+    const out = dev.createBuffer({ size: RUN * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    const code = `
+      @group(0) @binding(0) var<storage, read> data: array<f32>;
+      @group(0) @binding(1) var<storage, read_write> out: array<f32>;
+      @compute @workgroup_size(256)
+      fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+        let i = gid.x;
+        if (i >= ${RUN}u) { return; }
+        var s = 0.0;
+        // 连续读 64 个 float：合并访问，纯粹消耗带宽
+        for (var k = 0u; k < 64u; k = k + 1u) {
+          s = s + data[i * 64u + k];
+        }
+        out[i] = s;
+      }`;
+    const mod = dev.createShaderModule({ code });
+    const pipe = dev.createComputePipeline({ layout: 'auto', compute: { module: mod, entryPoint: 'main' } });
+    const bgs = bufs.map((buf) => dev.createBindGroup({
+      layout: pipe.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: buf } }, { binding: 1, resource: { buffer: out } }],
+    }));
+    st.bandwidthMB = nbuf * CHUNK_MB;
+
+    const spin2 = () => {
+      for (let k = 0; k < bgs.length; k++) {
+        const enc = dev.createCommandEncoder();
+        const pass = enc.beginComputePass();
+        pass.setPipeline(pipe);
+        pass.setBindGroup(0, bgs[k]);
+        pass.dispatchWorkgroups(Math.ceil(RUN / 256));
+        pass.end();
+        dev.queue.submit([enc.finish()]);
+      }
+      st.iters += 1;
+      if (st.iters % 3 === 0) show();
+      requestAnimationFrame(spin2);
+    };
+    spin2();
+  }
+
+  st.ready = true;
+  show();
+  console.log('HOG_READY', JSON.stringify({ mode: st.mode, allocatedMB: st.allocatedMB }));
+} catch (e) {
+  st.err = String(e?.message || e);
+  show();
+  console.log('HOG_FAILED', st.err);
+}
+</script>
+</body>
+</html>

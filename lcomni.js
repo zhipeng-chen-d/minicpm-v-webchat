@@ -57,8 +57,15 @@ const settings = {
   source: localStorage.getItem('wllama.source') || 'modelscope',
   backend: localStorage.getItem('wllama.backend') || 'auto',
   ctx: clampNum(localStorage.getItem('wllama.ctx') || 4096, 512, 32768, 4096),
-  imageSize: [0, 448, 896].includes(Number(localStorage.getItem('wllama.imageSize')))
-    ? Number(localStorage.getItem('wllama.imageSize')) : 448,
+  // 注意别写成 `includes(Number(getItem(...)))`：全新 profile 里 getItem 返回 null，
+  // Number(null) === 0，而 0 正是「保持原图」的合法值，于是 includes 通过、默认值永远
+  // 落到 0（原图/2048 上限），448 这个默认形同虚设。必须先判 null。
+  imageSize: (() => {
+    const raw = localStorage.getItem('wllama.imageSize');
+    if (raw === null) return 448;
+    const n = Number(raw);
+    return [0, 448, 896].includes(n) ? n : 448;
+  })(),
   maxTokens: clampNum(localStorage.getItem('wllama.maxTokens') || 512, 32, 2048, 512),
 };
 const saveSettings = () => {
