@@ -47,12 +47,19 @@ const theme = {
 };
 
 // ---------- 设置 ----------
+// 数字输入框拦不住手输，localStorage 里的值也可能是改坏了的；统一夹一下，
+// 免得 max_tokens 填成 99999 直接把上下文撑爆
+const clampNum = (v, lo, hi, dflt) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : dflt;
+};
 const settings = {
   source: localStorage.getItem('wllama.source') || 'modelscope',
   backend: localStorage.getItem('wllama.backend') || 'auto',
-  ctx: Number(localStorage.getItem('wllama.ctx') || 4096),
-  imageSize: Number(localStorage.getItem('wllama.imageSize') || 448),
-  maxTokens: Number(localStorage.getItem('wllama.maxTokens') || 512),
+  ctx: clampNum(localStorage.getItem('wllama.ctx') || 4096, 512, 32768, 4096),
+  imageSize: [0, 448, 896].includes(Number(localStorage.getItem('wllama.imageSize')))
+    ? Number(localStorage.getItem('wllama.imageSize')) : 448,
+  maxTokens: clampNum(localStorage.getItem('wllama.maxTokens') || 512, 32, 2048, 512),
 };
 const saveSettings = () => {
   for (const k of ['source', 'backend', 'ctx', 'imageSize', 'maxTokens']) {
@@ -130,22 +137,24 @@ function loadConvs() {
   if (!convs.find(c => c.id === currentId)) currentId = convs[0].id;
 }
 function persistConvs() {
-  const slim = strip => convs.slice(0, 40).map(c => ({
+  // ci 是对话下标，0 是最新的；只给最近的几条留缩略图
+  const build = (keepThumbs) => convs.slice(0, 40).map((c, ci) => ({
     ...c,
     items: c.items.map(it => (it.atts
-      ? { ...it, atts: it.atts.map(a => (strip ? { name: a.name } : { name: a.name, thumb: a.thumb })) }
+      ? { ...it, atts: it.atts.map(a => (ci < keepThumbs ? { name: a.name, thumb: a.thumb } : { name: a.name })) }
       : it)),
   }));
-  try {
-    localStorage.setItem('minicpm.convs', JSON.stringify(slim(false)));
+  const save = data => {
+    localStorage.setItem('minicpm.convs', JSON.stringify(data));
     localStorage.setItem('minicpm.current', currentId);
-  } catch {
-    // 缩略图攒多了会撞上 5 MB 配额；退一步只存文字，好歹对话别丢
-    try {
-      localStorage.setItem('minicpm.convs', JSON.stringify(slim(true)));
-      localStorage.setItem('minicpm.current', currentId);
-    } catch { /* 还是不行就算了 */ }
+    return true;
+  };
+  // 缩略图撞上 5 MB 配额时从最旧的对话开始丢，而不是一刀切把所有缩略图都删掉：
+  // 刚聊的那几条气泡里总得有图，很早以前的退化成文字也还能看
+  for (const keep of [40, 24, 12, 6, 2, 0]) {
+    try { return save(build(keep)); } catch { /* 再退一档 */ }
   }
+  return false;
 }
 const cur = () => convs.find(c => c.id === currentId) || convs[0];
 const isBlank = c => !c || c.items.length === 0;
@@ -355,7 +364,8 @@ function userHTML(it) {
     ? `<div class="attach-row">${it.atts.map(a => {
       // 优先原图，其次喂模型那份，最后才是刷新后仅剩的缩略图
       const src = a.full || a.url || a.thumb;
-      return `<button type="button" class="thumb" data-action="zoom-image" aria-label="查看大图">${src ? `<img src="${esc(src)}" alt="${esc(a.name)}" loading="lazy">` : icon('camera')}</button>`;
+      const onlyThumb = !(a.full || a.url);
+      return `<button type="button" class="thumb" data-action="zoom-image"${onlyThumb ? ' data-thumb-only="1"' : ''} aria-label="查看大图">${src ? `<img src="${esc(src)}" alt="${esc(a.name)}" loading="lazy">` : icon('camera')}</button>`;
     }).join('')}</div>`
     : '';
   return `<div class="msg-user">${atts}${it.text ? `<div class="bubble">${esc(it.text)}</div>` : ''}</div>`;
@@ -478,16 +488,16 @@ async function prepareImage(file) {
   syncComposer();
 }
 
-// 气泡里 132 px 宽，384 px 的长边留足高 DPI 余量；再大就开始心疼 localStorage 了
+// 气泡里 132 px 宽，288 px 够 2x 屏显示；再大 localStorage 就装不下几条对话了
 function makeThumb(bitmap) {
-  const s = Math.min(1, 384 / Math.max(bitmap.width, bitmap.height));
+  const s = Math.min(1, 288 / Math.max(bitmap.width, bitmap.height));
   const c = document.createElement('canvas');
   c.width = Math.max(1, Math.round(bitmap.width * s));
   c.height = Math.max(1, Math.round(bitmap.height * s));
   const g = c.getContext('2d');
   g.imageSmoothingQuality = 'high';
   g.drawImage(bitmap, 0, 0, c.width, c.height);
-  try { return c.toDataURL('image/jpeg', 0.82); } catch { return null; }
+  try { return c.toDataURL('image/jpeg', 0.78); } catch { return null; }
 }
 
 function dropImage() {
@@ -1137,24 +1147,19 @@ function regen(id) {
 
 // ---------- 看大图 ----------
 // 气泡里只有 132 px 宽，看图得能放大。点背景或按 Esc 关掉。
-function openLightbox(src) {
+function openLightbox(src, thumbOnly) {
   if (!src) return;
   const box = $('#lightbox');
   if (!box) return;
   const img = box.querySelector('img');
   img.src = src;
   img.alt = '大图';
+  // 只剩缩略图时（刷新过）直接说明，免得以为是应用把图压糊了
+  box.classList.toggle('is-thumb', !!thumbOnly);
   box.hidden = false;
   document.body.classList.add('lightbox-open');
   // 点图片以外的地方（黑色背景）就关掉，符合大多数看图工具的习惯
   box.onclick = e => { if (e.target === box) closeLightbox(); };
-  // 有机会就再取一次原图：object URL 是原图，dataURL 是刷新后的缩略图，
-  // 尺寸差一截时提示一下，免得以为还是糊的
-  img.decode?.().then(() => {
-    // 连点两张图时，慢的那个 decode 别把状态盖回去
-    if (img.src !== src && img.src !== new URL(src, location.href).href) return;
-    box.classList.toggle('is-thumb', img.naturalWidth > 0 && img.naturalWidth <= 384);
-  }).catch(() => {});
 }
 
 function closeLightbox() {
@@ -1320,9 +1325,14 @@ async function loadCacheInfo() {
 async function applySettings() {
   if ($('#setSource')) settings.source = $('#setSource').value;
   if ($('#setBackend')) settings.backend = $('#setBackend').value;
-  if ($('#setCtx')) settings.ctx = Number($('#setCtx').value) || 4096;
-  if ($('#setImgSize')) settings.imageSize = Number($('#setImgSize').value);
-  if ($('#setMaxTok')) settings.maxTokens = Number($('#setMaxTok').value) || 512;
+  if ($('#setCtx')) settings.ctx = clampNum($('#setCtx').value, 512, 32768, 4096);
+  if ($('#setImgSize')) {
+    // 空字符串 Number() 会变成 0，那正好是「保持原图」这个合法值，
+    // 所以这里必须显式判断，不能让选不中就悄悄切到原图
+    const raw = $('#setImgSize').value;
+    if (raw !== '' && [0, 448, 896].includes(Number(raw))) settings.imageSize = Number(raw);
+  }
+  if ($('#setMaxTok')) settings.maxTokens = clampNum($('#setMaxTok').value, 32, 2048, 512);
   saveSettings();
   location.reload();
 }
@@ -1421,7 +1431,7 @@ document.addEventListener('click', e => {
       $('#prompt').focus();
       break;
     case 'drop-image': dropImage(); break;
-    case 'zoom-image': openLightbox(btn.querySelector('img')?.src || ''); break;
+    case 'zoom-image': openLightbox(btn.querySelector('img')?.src || '', btn.dataset.thumbOnly === '1'); break;
     case 'close-lightbox': closeLightbox(); break;
     case 'copy-msg': {
       const it = cur().items.find(x => x.id === id);
