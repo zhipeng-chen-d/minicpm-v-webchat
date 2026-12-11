@@ -341,10 +341,12 @@ export function setup(ctx) {
     return out;
   }
 
-  // 长会话浸泡：让历史一直涨，看首字是否随时间漂移、堆是否一路涨
+  // 长会话浸泡：让历史一直涨，看首字是否随时间漂移、堆是否一路涨。
+  // opts.pad 给每轮追加等长填充，用来区分「周期由轮数决定」还是「由累计 token 数决定」。
   async function soak(opts = {}) {
     if (!isReady()) throw new Error('模型还没加载');
     const turns = Math.min(400, Math.max(4, Number(opts.turns) || 80));
+    const pad = Math.max(0, Math.min(4000, Number(opts.pad) || 0));
     const model = getModel();
     const history = [];
     const rows = [];
@@ -355,7 +357,8 @@ export function setup(ctx) {
     for (let i = 1; i <= turns; i++) {
       const n = 100 + i;
       // 每轮埋一个唯一数字，后面用来查历史是否还在
-      history.push({ role: 'user', content: `第 ${i} 轮：请只回答数字 ${n}，不要其他内容。` });
+      const filler = pad ? `（补充说明：${'这是用于测试上下文的填充文字。'.repeat(Math.ceil(pad / 14)).slice(0, pad)}）` : '';
+      history.push({ role: 'user', content: `第 ${i} 轮：请只回答数字 ${n}，不要其他内容。${filler}` });
       try {
         const r = await streamOnce(model, history, 12, 0.1);
         history.push({ role: 'assistant', content: r.out });

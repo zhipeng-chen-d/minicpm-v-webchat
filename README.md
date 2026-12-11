@@ -163,11 +163,15 @@ node serve.mjs
 排查时可在控制台看 `__omni.state`（含 `deviceLost`、最近一次自检耗时），
 用 `__omni.probe()` 现场复测首字。**测速前先关掉其他标签页和占显卡的程序**，否则读数会差好几倍。
 
-两套引擎现在基本齐平；剩下的差距在 omni 的 bf16 matmul 仍走标量装载（`VEC_SIZE=1`）。
+两套引擎现在基本齐平。bf16 matmul 也早已不是标量装载：`89e11d9`（load bf16 weights
+four values at a time）把权重装载改成一次读两个 u32、覆盖 4 个值，已在 `vendor-omni/`
+对应的构建里。
 
 上表是最初的基线。之后 omni 侧陆续合入了几轮 WebGPU 优化（ViT 切片编码、bind group
-跨 token 复用、tiled flash_attn 的 f16 packed dot），本节数字尚未按新构建重测；
-仓库里 `vendor-omni/` 实际对应的 commit 见 `vendor-omni/manifest.json`。
+跨 token 复用、tiled flash_attn 的 f16 packed dot、bf16 向量化装载）。按当前构建重测
+（v22，11 题回归集）：平均首字 940 ms、平均 77 tok/s、3 千字长文首字 1.41 s、448×448
+看图首字 1.08 s、11/11 通过。仓库里 `vendor-omni/` 实际对应的 commit 见
+`vendor-omni/manifest.json`。
 
 ## 质量回归集
 
@@ -214,7 +218,10 @@ __bench.export()                  # 导出最近一次回归 + 浸泡 + 基线
 ### 长会话浸泡
 
 `__bench.soak()` 每轮让模型回答一个唯一数字，历史只增不减，最后回查第 1 轮的数字。
-80 轮的结果：
+`soak({ turns, pad })` 的 `pad` 给每轮追加等长填充，用来区分「周期由轮数决定」还是
+「由累计 token 数决定」。
+
+**修复前**（默认 `checkpoint_min_step`）80 轮：
 
 | 指标 | 结果 |
 |---|---|
@@ -224,9 +231,45 @@ __bench.export()                  # 导出最近一次回归 + 浸泡 + 基线
 | JS 堆 | 4 → 6 MB（无泄漏迹象） |
 | 复测自检 | 0.26 s → 0.26 s（跑完浸泡后仍然健康） |
 
-但首字序列有明显锯齿：**每 7 轮出现一次 2–3 倍的尖峰**（0.56 → 0.73 s，随总历史变高），
-尖峰过后立刻回落到缓慢上升的基线。看着像提示缓存被周期性丢弃后重建，而不是显存压力
-（跑完的自检耗时完全没变）。这条待查，数据在 `bench/soak-baseline.json`。
+首字序列有明显锯齿：**每 7 轮出现一次 2–3 倍的尖峰**（0.56 → 0.73 s，随总历史变高），
+尖峰过后立刻回落到缓慢上升的基线。当时推测是提示缓存被周期性丢弃，但上下文才几百
+token，远没到 4096 的上限。
+
+### 锯齿的成因：混合架构的 context checkpoint 被间距规则删光
+
+模型是 `qwen35` 混合架构（SSM + 每 4 层一个全注意力，`full_attention_interval = 4`）。
+这类模型的全注意力层很少，前缀复用靠 llama.cpp 的 **context checkpoint**：复用要求
+「从最近一个 checkpoint 接着算」。而 checkpoint 的淘汰规则是「与上一个存活 checkpoint
+相距不足 `checkpoint_min_step` 就删」，默认 `8192`——短于 8192 token 的会话里几乎每个
+checkpoint 都落在这个范围内，于是只剩最旧的一个，需要时只能从头重新预填充。
+
+日志把两种状态分得很清楚：
+
+```
+restored context checkpoint (n_tokens = 574, n_past = 574, ...)   ← 正常轮次
+erased invalidated context checkpoint (pos_min = 11, ...)          ← 尖峰那轮
+```
+
+两个对照实验确认了它：
+
+- 固定 prompt 连跑 18 次：97–108 ms，完全平直 —— 短 prompt 说明不了问题
+- 每轮加 300 字填充：周期从 7 轮压缩到 2 轮 —— 周期由累计 token 数决定，不是轮数
+
+修法是把 `checkpoint_min_step` 设 0（关闭最小间距）。`wllama` 的 glue 层早就声明了
+这个字段，但 `loadModel()` 没转发，所以调用方设了也不生效（已在 `feat/omni-backend`
+修复）。**修复后** 80 轮：
+
+| 指标 | 修复前 | 修复后（`checkpoint_min_step = 0`） |
+|---|---|---|
+| 首字 | 0.27 → 0.48 s，每 7 轮 2–3 倍尖峰 | **0.28 → 0.33 s，无尖峰** |
+| 漂移（末/首） | 1.76× | **1.08×** |
+| 准确率 | 80/80 | 50/50（另跑 80 轮同样无尖峰） |
+| 显存 | 4302 MiB | 4268 MiB（无额外占用） |
+
+代价是短会话前几轮的基线略高（约 0.19 → 0.28 s，每轮都要存/恢复 checkpoint），
+换来的是一条不再随历史增长的平线。参考 llama.cpp #20225、#25023、PR #28302。
+
+数据在 `bench/soak-baseline.json`。
 
 完整记录：`bench/quality-baseline.json`、`bench/soak-baseline.json`。
 

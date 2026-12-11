@@ -1,8 +1,8 @@
 {
-    "compat":  true,
-    "run":  "48496323296",
+    "run":  "48723628904",
     "version":  "3.4.1",
-    "built":  "2026-12-10T15:51:32.0000000+08:00",
-    "ref":  "cf024b4",
-    "feature":  "f16 packed dot for tiled flash_attn"
+    "compat":  true,
+    "built":  "2026-12-11T14:29:28.9618637+08:00",
+    "ref":  "7015ade",
+    "feature":  "forward n_ctx_checkpoints / checkpoint_min_step"
 }

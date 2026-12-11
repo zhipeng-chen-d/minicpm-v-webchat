@@ -95,6 +95,9 @@ function log(...args) {
   const line = args.map(a => (typeof a === 'string' ? a : safeJSON(a))).join(' ');
   logLines.push(line);
   if (logLines.length > 400) logLines.splice(0, logLines.length - 400);
+  // 页面上没有日志面板时会全部丢掉，排查时又需要 C++ 侧的输出（每次 decode 的 token 数之类），
+  // 所以在 window 上留一份
+  window.__omniLogs = logLines;
   const el = $('#log');
   if (el) el.textContent = logLines.join('\n');
 }
@@ -813,6 +816,15 @@ async function loadModel(src, wantGpu) {
     // ?nb=/?nub= 只是给现场调参和回归测试留的口子，默认值就是实测最优。
     n_batch: over.n_batch || Number(urlParam('nb')) || 2048,
     n_ubatch: over.n_ubatch || Number(urlParam('nub')) || 256,
+    // 混合架构（SSM + 每 4 层一个全注意力，如 Qwen3.5）的前缀复用靠 context checkpoint：
+    // 复用要求「从最近一个 checkpoint 接着算」。但引擎默认 checkpoint_min_step = 8192，
+    // 且淘汰规则是「与上一个存活 checkpoint 相距不足 min_step 就删」——短于 8192 token
+    // 的会话里，几乎所有 checkpoint 都被删掉、只剩最旧的，于是长会话每 7 轮左右退化成
+    // 从头预填充，首字突刺 2–3 倍（llama.cpp #20225 / #25023 / PR #28302）。
+    // 设 0 = 关闭最小间距，checkpoint 才留得住。实测 80 轮无突刺，首字 0.28 → 0.33 s 平稳。
+    // ?cms= 可覆盖（-1 表示完全不传，退回引擎默认），?ckpt= 改槽位数。
+    n_ctx_checkpoints: Number(urlParam('ckpt')) || undefined,
+    checkpoint_min_step: urlParam('cms') !== null ? Number(urlParam('cms')) : 0,
       n_gpu_layers: gpu ? 99999 : 0,
       offload_kqv: gpu,
       mmproj_offload: gpu,
@@ -1456,7 +1468,8 @@ window.__omniBuild = (() => {
   return s ? (s.src.split('?')[1] || null) : null;
 })();
 if (urlParam('bench') === 'quality') {
-  import('./quality-bench.js')
+  // 带版本号，否则改过 quality-bench.js 后浏览器还会用缓存里的旧文件
+  import('./quality-bench.js?v=2')
     .then((m) => m.setup({ getModel: () => model, isReady: () => ready, settings, log }))
     .catch((e) => log('回归集加载失败', String(e.message || e)));
 }
