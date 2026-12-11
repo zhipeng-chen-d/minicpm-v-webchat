@@ -82,7 +82,7 @@ const imgStore = new Map();
 // 现场排查用：控制台里 __omni.state 看当前配置，__omni.probe() 复测一次首字
 window.__omni = {
   get state() {
-    return { ready, backend, tightMem, gpuLockHeld, gpuBusyHint, lastProbeMs };
+    return { ready, backend, tightMem, gpuLockHeld, gpuBusyHint, deviceLost, lastProbeMs };
   },
   probe: () => (ready && model ? probeTtft() : Promise.reject(new Error('模型还没加载'))),
   // 复检不方便等真出现显存压力，留两个钩子手动验：先 setTight(true) 再 recheck()
@@ -390,7 +390,10 @@ function syncComposer() {
 function renderBanner() {
   const b = $('#banner');
   let html = '', bad = false;
-  if (loading) {
+  if (deviceLost) {
+    bad = true;
+    html = `${icon('alert')}<span class="txt"><b>显卡设备被系统回收</b> <span>显存被占满时 WebGPU 会直接丢掉设备，模型内存已失效。关掉占显卡的程序后刷新页面即可恢复。</span></span><button class="btn" data-action="reload-page">刷新页面</button>`;
+  } else if (loading) {
     html = `${icon('download')}<span class="txt"><b>正在加载模型</b> <span id="bannerText">准备中…</span><div class="dl-bar"><i id="bannerBar" style="width:0%"></i></div></span>`;
   } else if (!ready) {
     bad = true;
@@ -520,24 +523,33 @@ async function resolveSource() {
 const sourceMatches = (m, src) => m.url === src.url && (m.mmprojUrl || '') === (src.mmprojUrl || '');
 
 // ---------- GPU 探测 ----------
-async function detectGpu() {
+async function detectGpu(attempt = 0) {
   if (!navigator.gpu) return { ok: false, reason: '浏览器不支持 WebGPU' };
+  const retry = async (why) => {
+    // 设备刚被系统回收时，GPU 进程还在重启，这一刻常常拿不到 adapter。
+    // 不重试就会静默落到 CPU，用户看到的只是「突然慢了上百倍」。
+    if (attempt < 2) {
+      await new Promise(r => setTimeout(r, 1200));
+      return detectGpu(attempt + 1);
+    }
+    return { ok: false, reason: why };
+  };
   try {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-    if (!adapter) return { ok: false, reason: '没有可用的 GPU' };
+    if (!adapter) return retry('没有可用的 GPU');
     if (!adapter.features.has('shader-f16')) return { ok: false, reason: 'GPU 不支持 shader-f16' };
     const info = adapter.info || {};
     return { ok: true, name: `${info.vendor || ''} ${info.architecture || ''}`.trim() || 'WebGPU' };
   } catch (e) {
-    return { ok: false, reason: String(e.message || e) };
+    return retry(String(e.message || e));
   }
 }
 
-// 空闲状态灯只有一处真源：显存偏紧时要带标记，否则每次发完请求都会把自检结果冲掉。
+// 空闲状态灯只有一处真源：显卡繁忙时要带标记，否则每次发完请求都会把自检结果冲掉。
 function setIdleStatus() {
   if (!ready) { setStatus('idle', '未加载'); return; }
   if (backend !== 'gpu') { setStatus('ready', '就绪 · CPU'); return; }
-  setStatus(tightMem ? 'warn' : 'ready', tightMem ? '就绪 · GPU（显存偏紧）' : '就绪 · GPU');
+  setStatus(tightMem ? 'warn' : 'ready', tightMem ? '就绪 · GPU（显卡繁忙）' : '就绪 · GPU');
 }
 
 // ---------- 跨标签页显存互斥 ----------
@@ -556,6 +568,9 @@ let gpuBusyHint = false;
 let gpuBusyPoll = 0;
 let tightMem = false;
 let lastProbeMs = null;
+// WebGPU 设备被系统回收（显存不够时 Chrome 会直接丢设备，而不是报一个可捕获的 OOM）。
+// 一旦丢了，这块 device 上所有 buffer 都失效，只能刷新页面重建。
+let deviceLost = false;
 
 async function tryGpuLock() {
   if (!navigator.locks) return true;   // 老浏览器没有 Web Locks，只能放过
@@ -637,15 +652,16 @@ async function recheckMemory() {
     tightMem = tight;
     setIdleStatus();
     if (tight && !wasTight) {
-      toast('显存变紧了：可能有别的页面或程序在占显卡，关掉会明显更快');
-      log('复检：显存偏紧', `${(ms / 1000).toFixed(2)} s`);
+      toast('显卡突然变忙了：可能有别的页面或程序在占显卡，关掉会明显更快');
+      log('复检：显卡繁忙', `${(ms / 1000).toFixed(2)} s`);
     } else if (wasTight) {
       log('复检：已恢复正常', `${(ms / 1000).toFixed(2)} s`);
     } else {
       log('复检', `${(ms / 1000).toFixed(2)} s`);
     }
   } catch (e) {
-    log('复检失败', String(e.message || e));
+    if (isDeviceLoss(e)) markDeviceLost(e);
+    else log('复检失败', String(e.message || e));
   }
 }
 
@@ -682,6 +698,7 @@ function progressUI(loaded, total) {
 
 async function start() {
   if (loading || ready) return;
+  if (deviceLost) { toast('显卡设备已丢失，刷新页面后才能重新加载'); return; }
   loading = true;
   gpuBusyHint = false;
   clearInterval(gpuBusyPoll);
@@ -834,16 +851,16 @@ async function loadModel(src, wantGpu) {
       let ms = await probeTtft();
       if (ms > GUARD_MS) {
         log('首字自检偏慢', `${(ms / 1000).toFixed(2)} s，降到 ubatch 128 重载`);
-        setStatus('busy', '显存偏紧，重载中');
-        $('#obHint').textContent = '显存偏紧，换更省内存的配置重载…';
+        setStatus('busy', '显卡繁忙，重载中');
+        $('#obHint').textContent = '显卡繁忙，换更省内存的配置重载…';
         try { await model.exit(); } catch { }
         await attempt(true, { n_batch: 1024, n_ubatch: 128 });
         ms = await probeTtft();
       }
       if (ms > GUARD_MS) {
         tightMem = true;
-        log('显存仍然偏紧', `${(ms / 1000).toFixed(2)} s，可能有别的页面在占显卡`);
-        toast('首字偏慢：可能有别的页面占着显卡，关掉会明显更快');
+        log('显卡仍然繁忙', `${(ms / 1000).toFixed(2)} s，可能有别的页面在占显卡`);
+        toast('首字偏慢：可能有别的页面或程序占着显卡，关掉会明显更快');
       } else {
         log('首字自检通过', `${(ms / 1000).toFixed(2)} s`);
       }
@@ -879,6 +896,7 @@ async function loadModel(src, wantGpu) {
 
 // ---------- 发送 ----------
 async function send() {
+  if (deviceLost) { toast('显卡设备已丢失，刷新页面后才能继续'); return; }
   if (!ready || busy) return;
   const input = $('#prompt');
   const text = input.value.trim();
@@ -987,6 +1005,11 @@ async function send() {
       out.text = answer ? `${answer}\n\n（已停止）` : '已停止。';
       if (answer) pushHistory(c, userText, answer, !!imgData);
       setIdleStatus();
+    } else if (isDeviceLoss(e)) {
+      // 设备丢了，这条消息不会再成功；把状态摊开说清楚，别让用户对着「就绪」一直重试
+      out.error = true;
+      out.text = '出错了：显卡设备被系统回收（多半是显存不够）。关掉占显卡的程序，再刷新页面。';
+      markDeviceLost(e);
     } else {
       out.error = true;
       out.text = `出错了：${e.message || e}`;
@@ -1014,6 +1037,7 @@ function pushHistory(c, userText, answer, withImage) {
 
 function regen(id) {
   if (busy) return;
+  if (deviceLost) { toast('显卡设备已丢失，刷新页面后才能继续'); return; }
   if (!ready) { toast('先加载模型，才能重新生成'); return; }
   const c = cur();
   const i = c.items.findIndex(it => it.id === id);
@@ -1221,6 +1245,31 @@ async function unloadModel() {
   renderAll();
 }
 
+// 判断一次失败是不是「设备没了」，而不是普通推理错误。
+// wllama 在 device lost 时抛的是 (ABORT)；不同浏览器还会给 device lost / OOM 之类的措辞。
+function isDeviceLoss(e) {
+  const s = `${e?.name || ''} ${e?.message || e || ''}`;
+  return /\(ABORT\)|device\s*lost|external instance|out of memory|\bOOM\b/i.test(s);
+}
+
+function markDeviceLost(reason) {
+  if (deviceLost) return;
+  deviceLost = true;
+  model = null;
+  ready = false;
+  busy = false;
+  hasVision = false;
+  backend = 'cpu';
+  tightMem = false;
+  releaseGpuLock();
+  setStatus('error', '显卡设备已丢失');
+  renderBanner();
+  syncComposer();
+  toast('显卡设备被系统回收（显存不够）。关掉占显卡的程序，然后刷新页面');
+  log('设备丢失', String(reason || '').slice(0, 200));
+  renderAll();
+}
+
 async function clearCache() {
   if (loading) { toast('正在加载或下载模型，等它完成再清除'); return; }
   try {
@@ -1282,6 +1331,7 @@ document.addEventListener('click', e => {
     }
     case 'regen': regen(id); break;
     case 'start': start(); break;
+    case 'reload-page': location.reload(); break;
     case 'open-settings': openSettings(btn.dataset.tab); break;
     case 'close-settings': closeSettings(); break;
     case 'set-tab': settingsTab = btn.dataset.tab; renderSettings(); syncSettingsControls(); loadCacheInfo(); break;
