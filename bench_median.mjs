@@ -69,7 +69,8 @@ async function waitFor(page, expr, ms, label) {
   throw new Error(`等不到 ${label}`);
 }
 (async () => {
-  const PROFILE = `C:/Users/74581/AppData/Local/Temp/median-${scenario}-${rep}-${Date.now()}`;
+  // PROFILE_DIR 可覆盖：传同一个目录跑两次，就能看出「HTTP 缓存命中后重新加载」快多少
+  const PROFILE = process.env.PROFILE_DIR || `C:/Users/74581/AppData/Local/Temp/median-${scenario}-${rep}-${Date.now()}`;
   chrome = spawn(CHROME, [
     `--remote-debugging-port=${PORT}`, `--user-data-dir=${PROFILE}`,
     '--no-first-run', '--no-default-browser-check', '--enable-unsafe-webgpu',
@@ -91,8 +92,10 @@ async function waitFor(page, expr, ms, label) {
   await page.send('Runtime.enable');
 
   await waitFor(page, `!!document.querySelector('#btnStart')`, 30000, '#btnStart');
+  const loadStart = Date.now();
   await page.eval(`document.querySelector('#btnStart').click()`);
   await waitFor(page, `!!(window.__omni && window.__omni.state.ready)`, 300000, 'ready');
+  const loadMs = Date.now() - loadStart;
   const backend = await page.eval(`window.__omni.state.backend`);
 
   // probe() 取「返回」的毫秒数（内部自测值），不是外层 wall clock
@@ -100,7 +103,7 @@ async function waitFor(page, expr, ms, label) {
     const v = await window.__omni.probe();
     return typeof v === 'number' ? Math.round(v) : v;
   })()`);
-  log(`就绪 backend=${backend} probe=${probe}ms extra="${EXTRA}"`);
+  log(`就绪 backend=${backend} 加载 ${(loadMs / 1000).toFixed(1)}s probe=${probe}ms extra="${EXTRA}"`);
 
   const hasImage = scenario.startsWith('img');
   const shortPrompt = hasImage || scenario === 'noimg';
@@ -157,7 +160,7 @@ async function waitFor(page, expr, ms, label) {
     : null;
 
   console.log(JSON.stringify({
-    scenario, rep, extra: EXTRA, backend, probe, ttft, total, answer: m.answer, decode, stat: m.txt,
+    scenario, rep, extra: EXTRA, backend, loadMs, probe, ttft, total, answer: m.answer, decode, stat: m.txt,
   }));
 
   page.close();
