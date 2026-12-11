@@ -497,13 +497,13 @@ function renderBanner() {
   let html = '', bad = false;
   if (deviceLost) {
     bad = true;
-    html = `${icon('alert')}<span class="txt"><b>显卡设备被系统回收</b> <span>显存被占满时 WebGPU 会直接丢掉设备，模型内存已失效。关掉占显卡的程序后刷新页面即可恢复。</span></span><button class="btn" data-action="reload-page">刷新页面</button>`;
+    html = `${icon('alert')}<span class="txt"><b>显卡设备被系统回收</b> <span>WebGPU 的 device 被丢掉了，模型内存已失效。关掉占显卡的程序后刷新页面即可恢复。</span></span><button class="btn" data-action="reload-page">刷新页面</button>`;
   } else if (loading) {
     html = `${icon('download')}<span class="txt"><b>正在加载模型</b> <span id="bannerText">准备中…</span><div class="dl-bar"><i id="bannerBar" style="width:0%"></i></div></span>`;
   } else if (!ready) {
     bad = true;
     const txt = gpuBusyHint
-      ? `<b>显卡被另一个窗口占用</b> <span>同一块显卡同时跑两份模型会慢 8 倍，关掉那个窗口再点这里。</span>`
+      ? `<b>显卡被另一个窗口占用</b> <span>同一块显卡同时跑两份模型会明显变慢，关掉那个窗口再点这里。</span>`
       : `<b>模型还没加载</b> <span>加载之后才能发送。你写的内容会留在这里。</span>`;
     html = `${icon('alert')}<span class="txt">${txt}</span><button class="btn" data-action="start">${gpuBusyHint ? '重试' : '加载模型'}</button>`;
   }
@@ -669,9 +669,11 @@ function setIdleStatus() {
 }
 
 // ---------- 跨标签页显存互斥 ----------
-// 同一块显卡上再塞第二份模型（或者另一个开着大 batch 的页面），总量一过线，
-// 驱动就把权重降级到慢速内存：纯文字首字从 1 s 变成 8 s。所以同一时间只让
-// 一个标签页持有 GPU 模型，后来者先提示，等前一个关掉或卸载再加载。
+// 同一块显卡上再塞第二份模型（或者另一个占着显卡干活的页面），会互相拖慢。这里要小心
+// 一个曾经写错的归因：早先记的是「总量一过线，驱动就把权重降级到慢速内存，首字从 1 s
+// 变成 8 s」，但后来复测发现纯显存占用（页内分配 8 GB 哑存）并不会掉速，把 GPU 利用率
+// 打满才会慢 4 倍——所以代价主要来自算力争抢，不是显存过线。反正两种情况都该避免：
+// 同一时间只让一个标签页持有 GPU 模型，后来者先提示，等前一个关掉或卸载再加载。
 // 用 Web Locks 而不是 localStorage 心跳：锁由浏览器托管，页面崩了也会自动释放。
 const GPU_LOCK = 'minicpm-v-gpu-model';
 // 首字自检阈值。?guardms=<n> 只是给回归测试用的口子（故意调低可以强制走降级分支），
@@ -957,7 +959,7 @@ async function loadModel(src, wantGpu) {
 
   // 同一块显卡只允许一个标签页持有模型
   if (wantGpu && !(await tryGpuLock())) {
-    const e = new Error('另一个标签页正在用这块显卡跑模型。同一块显卡跑两份会慢 8 倍，关掉那个页面再点重试。');
+    const e = new Error('另一个标签页正在用这块显卡跑模型。同一块显卡跑两份会明显变慢，关掉那个页面再点重试。');
     e.code = 'GPU_BUSY';
     throw e;
   }
@@ -1115,7 +1117,10 @@ async function send() {
   let firstAt = null;
   let reqTtft = null;
   let answer = '';
+  // 流式刷新间隔。默认 60 ms；?paint=<ms> 是给「渲染是否拖慢 decode」做 A/B 用的口子
+  // （和 ?nb=/?nub=/?mmproj= 同类）。设成很大的值等于关掉流式重绘。
   let lastPaint = 0;
+  const paintMs = Number(urlParam('paint')) || 60;
   let observedPrompt = 0;
 
   const paint = () => {
@@ -1142,7 +1147,7 @@ async function send() {
       if (firstAt === null) firstAt = performance.now();
       answer += d;
       const now = performance.now();
-      if (now - lastPaint > 60) {
+      if (now - lastPaint > paintMs) {
         paint();
         scrollToEnd();
         lastPaint = now;
