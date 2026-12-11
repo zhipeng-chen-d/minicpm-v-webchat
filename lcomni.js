@@ -365,7 +365,8 @@ function userHTML(it) {
       // 优先原图，其次喂模型那份，最后才是刷新后仅剩的缩略图
       const src = a.full || a.url || a.thumb;
       const onlyThumb = !(a.full || a.url);
-      return `<button type="button" class="thumb" data-action="zoom-image"${onlyThumb ? ' data-thumb-only="1"' : ''} aria-label="查看大图">${src ? `<img src="${esc(src)}" alt="${esc(a.name)}" loading="lazy">` : icon('camera')}</button>`;
+      // 不固定 4:3：竖拍的手机照片会被裁掉大半，看着就像图糊了
+      return `<button type="button" class="thumb" data-action="zoom-image"${onlyThumb ? ' data-thumb-only="1"' : ''} aria-label="查看大图">${src ? `<img src="${esc(src)}" alt="${esc(a.name)}" loading="lazy">` : `<span class="thumb-fallback">${icon('camera')}</span>`}</button>`;
     }).join('')}</div>`
     : '';
   return `<div class="msg-user">${atts}${it.text ? `<div class="bubble">${esc(it.text)}</div>` : ''}</div>`;
