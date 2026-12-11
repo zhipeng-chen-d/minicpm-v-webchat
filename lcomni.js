@@ -67,6 +67,65 @@ const saveSettings = () => {
   }
 };
 
+// ---------- 上下文预算 ----------
+// 浏览器里没有 tokenizer，只能按字符估，再用引擎每轮回来的 prompt_tokens 校准。
+// 估偏了不会出错，只是会提前丢掉几轮历史；估少了才会撞上 n_ctx
+// （这个 fork 的 common.h 里 ctx_shift 默认 false，溢出不自动移位，只会失败）。
+const TOK_CJK = 0.6;        // 单个中日韩字符约 0.6 token，偏保守
+const TOK_OTHER = 1 / 3.6;  // 其余字符约 3.6 字符 1 token
+const CJK_RE = /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uff60\uffe0-\uffe6]/;
+const clampFloat = (v, lo, hi, dflt) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt;
+};
+// 两个学到量：文本校准系数、单张图的 token 数。都存在本地，刷新后接着用。
+let tokenCalib = clampFloat(localStorage.getItem('wllama.tokenCalib') || 1, 0.5, 2, 1);
+let imageTokens = clampFloat(localStorage.getItem('wllama.imageTokens') || 0, 0, 4096, 0);
+
+const baseTokens = (text) => {
+  let cjk = 0, other = 0;
+  for (const ch of String(text || '')) (CJK_RE.test(ch) ? cjk++ : other++);
+  return cjk * TOK_CJK + other * TOK_OTHER;
+};
+const estimateTokens = (text) => baseTokens(text) * tokenCalib;
+
+// 从最近一轮往前装，装不下就丢掉最早的整轮。
+// 保留的后缀必须从一条 user 开始，否则模型会收到半截问答。
+function fitHistory(hist, budget) {
+  if (!(budget > 0)) return { history: [], dropped: hist.length };
+  let used = 0, keep = 0;
+  for (let i = hist.length - 1; i >= 0; i--) {
+    const t = estimateTokens(hist[i].content) + 8; // 每条消息的模板开销
+    if (used + t > budget) break;
+    used += t;
+    keep++;
+  }
+  let start = hist.length - keep;
+  while (start < hist.length && hist[start].role !== 'user') start++;
+  return { history: hist.slice(start), dropped: start };
+}
+
+// 用本轮实测的 prompt_tokens 反过来校准估算比例；只调一点点，避免一轮跑偏。
+function calibrate(observed, textAll, sawImage) {
+  if (!(observed > 0)) return;
+  if (sawImage) {
+    const img = observed - estimateTokens(textAll);
+    if (img > 0 && img < 4096) {
+      imageTokens = img;
+      localStorage.setItem('wllama.imageTokens', String(Math.round(img)));
+    }
+    return;
+  }
+  const base = baseTokens(textAll);
+  if (base < 32) return; // 太短的样本噪声大
+  const want = observed / base;
+  // 每轮最多动 20%，单轮异常读数（缓存命中、模板差异）不至于把系数带飞
+  const blended = tokenCalib * 0.8 + want * 0.2;
+  const capped = Math.min(tokenCalib * 1.2, Math.max(tokenCalib * 0.8, blended));
+  tokenCalib = clampFloat(capped, 0.5, 2, tokenCalib);
+  localStorage.setItem('wllama.tokenCalib', tokenCalib.toFixed(3));
+}
+
 // ---------- 运行状态 ----------
 let model = null;
 let ready = false;
@@ -976,6 +1035,30 @@ async function send() {
   const imgName = imageName || '图片';
 
   const c = cur();
+
+  // 上下文预算：先扣掉这一条提问和输出额度，剩下的才给历史。
+  // 整段 prompt 超窗口时引擎会直接失败，所以在这里就先只带最近的几轮。
+  // ?budget=0 关掉裁剪，留一个 A/B 口子（验证裁剪是否影响答案质量时用）。
+  const budgetOff = urlParam('budget') === '0';
+  const templateOverhead = 32;
+  const promptEst = estimateTokens(userText) + (imgData ? (imageTokens || 640) : 0);
+  let outTokens = settings.maxTokens;
+  let histBudget = settings.ctx - templateOverhead - promptEst - outTokens;
+  if (histBudget < 0) {
+    // 这条提问本身就顶到窗口了：先把输出额度让出来，至少让问题发得出去
+    outTokens = Math.max(64, settings.ctx - templateOverhead - promptEst - 64);
+    histBudget = settings.ctx - templateOverhead - promptEst - outTokens;
+  }
+  if (histBudget < 0 && !budgetOff) {
+    toast(`这条内容约 ${Math.ceil(promptEst)} token，已超出上下文窗口 ${settings.ctx}；请缩短内容或调大上下文后再发`);
+    return;
+  }
+  // 注意：从头部裁掉会让这一轮的 prefix cache 失效，只在确实超预算时才发生
+  const { history: sentHistory, dropped } = budgetOff
+    ? { history: c.history || [], dropped: 0 }
+    : fitHistory(c.history || [], histBudget);
+  if (dropped) log('上下文裁剪', `省略最早 ${dropped} 条历史；本条约 ${Math.round(promptEst)} token，输出留 ${outTokens}`);
+
   if (c.title === '新对话') c.title = userText.slice(0, 24) || '看图对话';
 
   input.value = '';
@@ -1011,12 +1094,16 @@ async function send() {
   syncComposer();
   setStatus('busy', '思考中');
 
-  const messages = [...(c.history || []), {
+  const messages = [...sentHistory, {
     role: 'user',
     content: imgData
       ? [{ type: 'image', data: imgData.slice(0) }, { type: 'text', text: userText }]
       : userText,
   }];
+  // 校准用：把这次真正发出去的文字拼起来（图片不计入文本估算）
+  const textAll = messages.map(m => Array.isArray(m.content)
+    ? m.content.filter(x => x.type === 'text').map(x => x.text).join(' ')
+    : m.content).join('\n');
 
   abortCtrl = new AbortController();
   const started = performance.now();
@@ -1024,6 +1111,7 @@ async function send() {
   let reqTtft = null;
   let answer = '';
   let lastPaint = 0;
+  let observedPrompt = 0;
 
   const paint = () => {
     const el = document.querySelector(`.msg-ai[data-id="${out.id}"] .content`);
@@ -1033,7 +1121,7 @@ async function send() {
   try {
     const stream = await model.createChatCompletion({
       messages,
-      max_tokens: settings.maxTokens,
+      max_tokens: outTokens,
       temperature: 0.3,
       stream: true,
       cache_prompt: true,
@@ -1041,6 +1129,9 @@ async function send() {
     });
 
     for await (const chunk of stream) {
+      // usage 出现在最后一个 chunk 上，那时 delta 是空的，
+      // 所以必须在 continue 之前抓，否则永远读不到校准样本
+      if (chunk.usage?.prompt_tokens) observedPrompt = chunk.usage.prompt_tokens;
       const d = chunk.choices?.[0]?.delta?.content || '';
       if (!d) continue;
       if (firstAt === null) firstAt = performance.now();
@@ -1059,10 +1150,15 @@ async function send() {
 
     out.text = answer;
     out.streaming = false;
+    calibrate(observedPrompt, textAll, !!imgData);
     const totalMs = performance.now() - started;
     const ttft = firstAt ? firstAt - started : null;
     reqTtft = ttft;
-    out.stat = [ttft ? `首字 ${(ttft / 1000).toFixed(2)} s` : null, `总 ${(totalMs / 1000).toFixed(1)} s`].filter(Boolean).join(' · ');
+    out.stat = [
+      ttft ? `首字 ${(ttft / 1000).toFixed(2)} s` : null,
+      `总 ${(totalMs / 1000).toFixed(1)} s`,
+      dropped ? `省略最早 ${dropped} 条历史` : null,
+    ].filter(Boolean).join(' · ');
     out.at = Date.now();
 
     pushHistory(c, userText, answer, !!imgData);
