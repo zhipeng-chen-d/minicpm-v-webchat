@@ -1,8 +1,8 @@
 {
-    "run":  "48723628904",
+    "run":  "48729247609",
     "version":  "3.4.1",
     "compat":  true,
-    "built":  "2026-12-11T14:29:28.9618637+08:00",
-    "ref":  "7015ade",
-    "feature":  "forward n_ctx_checkpoints / checkpoint_min_step"
+    "built":  "2026-12-11T15:02:03.6263051+08:00",
+    "ref":  "4af341a",
+    "feature":  "forward checkpoint params + WebGPU device-memory accounting"
 }
