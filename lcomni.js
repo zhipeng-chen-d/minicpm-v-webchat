@@ -509,10 +509,14 @@ function renderBanner() {
     html = `${icon('download')}<span class="txt"><b>正在加载模型</b> <span id="bannerText">准备中…</span><div class="dl-bar"><i id="bannerBar" style="width:0%"></i></div></span>`;
   } else if (!ready) {
     bad = true;
-    const txt = gpuBusyHint
-      ? `<b>显卡被另一个窗口占用</b> <span>同一块显卡同时跑两份模型会明显变慢，关掉那个窗口再点这里。</span>`
-      : `<b>模型还没加载</b> <span>加载之后才能发送。你写的内容会留在这里。</span>`;
-    html = `${icon('alert')}<span class="txt">${txt}</span><button class="btn" data-action="start">${gpuBusyHint ? '重试' : '加载模型'}</button>`;
+    if (runtimeSupport?.blocked) {
+      html = `${icon('alert')}<span class="txt"><b>当前设备暂不支持</b> <span>${esc(runtimeSupport.banner)}</span></span>`;
+    } else {
+      const txt = gpuBusyHint
+        ? `<b>显卡被另一个窗口占用</b> <span>同一块显卡同时跑两份模型会明显变慢，关掉那个窗口再点这里。</span>`
+        : `<b>模型还没加载</b> <span>加载之后才能发送。你写的内容会留在这里。</span>`;
+      html = `${icon('alert')}<span class="txt">${txt}</span><button class="btn" data-action="start">${gpuBusyHint ? '重试' : '加载模型'}</button>`;
+    }
   }
   b.hidden = !html;
   b.className = `banner${bad ? ' bad' : ''}`;
@@ -645,6 +649,61 @@ async function resolveSource() {
 }
 const sourceMatches = (m, src) => m.url === src.url && (m.mmprojUrl || '') === (src.mmprojUrl || '');
 
+// ---------- 运行环境预检 ----------
+// ggml-webgpu 的 WGSL 着色器用到了 subgroups（Chromium/Dawn 的扩展），WebKit 不认识这些内置变量，
+// 着色器直接编译失败；GPU 用不了时只能退到 CPU，把整份权重（约 1.8 GB）塞进 wasm 线性内存——
+// 实测 iPhone 15 Pro Max 的 Safari 单标签页 wasm 内存 1 GiB 就会崩（768 MB 尚可）。
+// iPhone / iPad 上所有浏览器都是 WebKit，所以这类设备在下载前就拦住，免得白下 1.8 GB 再崩页。
+const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+let runtimeSupport = null;   // probeRuntime() 的结果，renderBanner / start 都会看它
+
+// 判断 WebGPU 能不能真正跑起 ggml 的着色器：
+// 优先看 adapter.features 里有没有 subgroups（新一些的 Chrome / Edge）；
+// 有些版本不把它列出来、着色器却编得过，这时实际编译一段最准。
+async function adapterCanRunShaders(adapter) {
+  if (adapter.features.has('subgroups')) return true;
+  let dev;
+  try {
+    dev = await adapter.requestDevice();
+    const mod = dev.createShaderModule({ code: 'enable subgroups; @compute @workgroup_size(1) fn main() {}' });
+    const info = await mod.getCompilationInfo();
+    return !(info.messages || []).some(m => m.type === 'error');
+  } catch {
+    return false;
+  } finally {
+    try { dev?.destroy(); } catch { /* ignore */ }
+  }
+}
+
+async function probeRuntime() {
+  const out = { ios: IS_IOS, gpu: 'no-webgpu', gpuName: '', blocked: false, detail: '', banner: '' };
+  if (navigator.gpu) {
+    try {
+      const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+      if (!adapter) out.gpu = 'no-adapter';
+      else if (!adapter.features.has('shader-f16')) out.gpu = 'no-f16';
+      else if (!(await adapterCanRunShaders(adapter))) out.gpu = 'no-subgroups';
+      else {
+        out.gpu = 'ok';
+        const info = adapter.info || {};
+        out.gpuName = `${info.vendor || ''} ${info.architecture || ''}`.trim() || 'WebGPU';
+      }
+    } catch { out.gpu = 'error'; }
+  }
+  if (IS_IOS) {
+    out.blocked = true;
+    if (out.gpu === 'ok') {
+      out.detail = 'iPhone / iPad 的浏览器内存不足以装下约 1.8 GB 权重';
+      out.banner = '这台设备有 WebGPU，但浏览器给单个网页的内存装不下约 1.8 GB 权重。请改用电脑上的 Chrome 或 Edge 打开。';
+    } else {
+      out.detail = 'iPhone / iPad 的浏览器内核（WebKit）缺少 WebGPU 必需的 subgroups 支持，内存也装不下约 1.8 GB 权重';
+      out.banner = 'iPhone / iPad 上的浏览器都基于 WebKit，WebGPU 缺少模型推理必需的 subgroups 能力，CPU 也装不下约 1.8 GB 权重。请改用电脑上的 Chrome 或 Edge 打开。';
+    }
+  }
+  return out;
+}
+
 // ---------- GPU 探测 ----------
 async function detectGpu(attempt = 0) {
   if (!navigator.gpu) return { ok: false, reason: '浏览器不支持 WebGPU' };
@@ -661,6 +720,8 @@ async function detectGpu(attempt = 0) {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) return retry('没有可用的 GPU');
     if (!adapter.features.has('shader-f16')) return { ok: false, reason: 'GPU 不支持 shader-f16' };
+    // 光有 WebGPU 不够：不支持 subgroups 的（Safari/WebKit）编不过着色器，走 GPU 只会白等
+    if (!(await adapterCanRunShaders(adapter))) return { ok: false, reason: 'GPU 不支持 subgroups 着色器' };
     const info = adapter.info || {};
     return { ok: true, name: `${info.vendor || ''} ${info.architecture || ''}`.trim() || 'WebGPU' };
   } catch (e) {
@@ -821,8 +882,41 @@ function progressUI(loaded, total) {
   paintProgress(loaded, total);
 }
 
+// 下载模型，中断（锁屏/切后台/换网络时 Safari 关掉 OPFS 同步句柄报 AccessHandle is closed，
+// 或网络抖动）时自动重试，不用让用户回到首屏手动点「重试」。
+const DOWNLOAD_RETRIES = 2;
+async function downloadModelWithRetry(model, src) {
+  let lastErr;
+  for (let i = 0; i <= DOWNLOAD_RETRIES; i++) {
+    const ac = new AbortController();
+    try {
+      return await model.modelManager.downloadModel(
+        { url: src.url, mmprojUrl: src.mmprojUrl },
+        {
+          progressCallback: ({ loaded, total }) => progressUI(loaded, total),
+          signal: ac.signal,
+        }
+      );
+    } catch (e) {
+      lastErr = e;
+      if (i === DOWNLOAD_RETRIES) break;
+      // 一次下载两个文件是并行的；失败的只是其中一个协程，另一个可能还在写 OPFS。
+      // 不中止它，重试的协程会和它抢同一个文件句柄，所以 abort 并留一点时间让 worker 退出。
+      try { ac.abort(); } catch { /* ignore */ }
+      const why = String(e?.message || e).replace(/\s+/g, ' ').slice(0, 120);
+      log('下载中断', `第 ${i + 1} 次失败：${why}；${i + 2} 秒后自动重试`);
+      $('#obHint').textContent = `下载中断（${why}），正在自动重试（${i + 1}/${DOWNLOAD_RETRIES}）…`;
+      lastProgress = null;
+      paintProgress(0, 0);
+      await new Promise(r => setTimeout(r, 1000 * (i + 2)));
+    }
+  }
+  throw lastErr;
+}
+
 async function start() {
   if (loading || ready) return;
+  if (runtimeSupport?.blocked) { toast(runtimeSupport.banner); return; }
   if (deviceLost) { toast('显卡设备已丢失，刷新页面后才能重新加载'); return; }
   loading = true;
   gpuBusyHint = false;
@@ -910,12 +1004,10 @@ async function loadModel(src, wantGpu) {
     $('#obDl').hidden = false;
     setStatus('busy', '下载模型中');
     $('#obHint').textContent = '正在下载模型（只需一次）…';
-    entry = await model.modelManager.downloadModel(
-      { url: src.url, mmprojUrl: src.mmprojUrl },
-      { progressCallback: ({ loaded, total }) => progressUI(loaded, total) }
-    );
+    entry = await downloadModelWithRetry(model, src);
     $('#obDl').hidden = true;
     lastProgress = null;
+    $('#obHint').textContent = '模型下载完成，正在加载…';
   } else {
     log('使用已缓存模型', `${(cached.size / 1e6).toFixed(0)} MB`);
     $('#obHint').textContent = '已找到本地缓存，直接加载…';
@@ -1661,16 +1753,38 @@ document.addEventListener('keydown', e => {
   $('#themeColor').content = document.documentElement.dataset.theme === 'dark' ? '#0F1412' : '#F1F3EE';
 
   // 设备与缓存探测
-  const g = await detectGpu().catch(() => ({ ok: false, reason: '探测失败' }));
-  $('#obDevice').textContent = g.ok ? `显卡：${g.name} · 会用 WebGPU` : `没有可用的 WebGPU（${g.reason}）· 用 CPU 兜底`;
+  const rt = await probeRuntime();
+  runtimeSupport = rt;
 
   let cachedMb = 0;
   try {
     const mgr = new Wllama({ default: wasmUrl }, { logger: { log: () => { }, debug: () => { }, warn: () => { }, error: () => { } } });
     window.__cacheManager = mgr;
     const list = await mgr.modelManager.getModels();
-    if (list.length) {
-      cachedMb = list.reduce((n, m) => n + Math.max(0, m.size), 0) / 1e6;
+    if (list.length) cachedMb = list.reduce((n, m) => n + Math.max(0, m.size), 0) / 1e6;
+  } catch { /* ignore */ }
+
+  if (rt.blocked) {
+    // 跑不了的设备（iPhone / iPad）：拦在「开始使用」之前，不触发下载；就算之前已经缓存过权重也不让点加载
+    $('#obDevice').textContent = `当前设备暂不支持：${rt.detail}`;
+    $('#btnStart').disabled = true;
+    $('#btnStart').textContent = '当前设备暂不支持';
+    $('#obHint').textContent = '请改用电脑上的 Chrome 或 Edge 打开本页；这台设备上不会下载模型' +
+      (cachedMb ? `（此前已缓存 ${cachedMb.toFixed(0)} MB 权重，可在 设置 → 缓存 里清除）。` : '。');
+    $('#gate').hidden = false;
+    setStatus('warn', '设备不支持');
+    renderBanner();
+    log('设备预检', `${rt.detail}（gpu=${rt.gpu}）`);
+  } else {
+    const reason = {
+      'no-webgpu': '浏览器不支持 WebGPU', 'no-adapter': '没有可用的 GPU',
+      'no-f16': 'GPU 不支持 shader-f16', 'no-subgroups': 'GPU 不支持 subgroups 着色器', 'error': '探测失败',
+    }[rt.gpu] || '不可用';
+    $('#obDevice').textContent = rt.gpu === 'ok'
+      ? `显卡：${rt.gpuName} · 会用 WebGPU`
+      : `没有可用的 WebGPU（${reason}）· 用 CPU 兜底`;
+
+    if (cachedMb) {
       $('#btnStart').textContent = `开始使用（已缓存 ${cachedMb.toFixed(0)} MB）`;
       $('#obHint').textContent = '模型已经在浏览器里了，点开始就直接加载。';
       // 已经缓存过，就不必看首屏，直接进对话
@@ -1678,22 +1792,22 @@ document.addEventListener('keydown', e => {
       setStatus('warn', '点这里加载');
       renderBanner();
     }
-  } catch { /* ignore */ }
 
-  const local = await localModels().catch(() => null);
-  // 已经有缓存时别用本地权重把它盖掉，不然按钮上的缓存大小会莫名其妙消失
-  if (local && !cachedMb) {
-    $('#btnStart').textContent = '开始使用（本地模型）';
-    $('#obHint').textContent = '检测到 /models 里的本地权重，不下载。';
-  }
+    const local = await localModels().catch(() => null);
+    // 已经有缓存时别用本地权重把它盖掉，不然按钮上的缓存大小会莫名其妙消失
+    if (local && !cachedMb) {
+      $('#btnStart').textContent = '开始使用（本地模型）';
+      $('#obHint').textContent = '检测到 /models 里的本地权重，不下载。';
+    }
 
-  if (!crossOriginIsolated) {
-    $('#obHint').textContent = '正在启用跨源隔离，页面会自动刷新一次…';
-    await ensureIsolated();
-  } else if (new URL(location.href).searchParams.has('coi')) {
-    const u = new URL(location.href);
-    u.searchParams.delete('coi');
-    window.history.replaceState(null, '', u);
+    if (!crossOriginIsolated) {
+      $('#obHint').textContent = '正在启用跨源隔离，页面会自动刷新一次…';
+      await ensureIsolated();
+    } else if (new URL(location.href).searchParams.has('coi')) {
+      const u = new URL(location.href);
+      u.searchParams.delete('coi');
+      window.history.replaceState(null, '', u);
+    }
   }
 
   $('#prompt').focus();
