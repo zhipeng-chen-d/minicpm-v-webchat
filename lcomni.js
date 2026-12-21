@@ -595,7 +595,7 @@ async function ensureIsolated() {
   const n = Number(url.searchParams.get('coi') || 0);
   if (n >= 3) return false;
   try {
-    await navigator.serviceWorker.register(asset('./coi-sw.js'));
+    await navigator.serviceWorker.register(asset('./coi-sw.js'), { updateViaCache: 'none' });
     await navigator.serviceWorker.ready;
     if (!navigator.serviceWorker.controller) {
       await new Promise(resolve => {
