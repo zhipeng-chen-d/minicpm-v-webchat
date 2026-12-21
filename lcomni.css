@@ -289,6 +289,12 @@ body.lightbox-open{overflow:hidden}
 #btnNavCompact{display:none}
 .app.nav-collapsed #btnNavCompact{display:inline-grid}
 @media (max-width:820px){#btnNavCompact{display:inline-grid}}
+/* 设置页盖在主区之上（z-index:7），收起侧栏后顶栏按钮会被它挡住；
+   桌面端把展开按钮浮到设置页上方，并给「设置」标题让出位置 */
+@media (min-width:821px){
+  .app.nav-collapsed #btnNavCompact{position:absolute;left:16px;top:9px;z-index:9}
+  .app.nav-collapsed #settings:not([hidden]) .set-head{padding-left:60px}
+}
 
 /* ---------- 紧凑形态 ---------- */
 @media (max-width:820px){
