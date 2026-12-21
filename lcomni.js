@@ -200,16 +200,19 @@ function setStatus(kind, text) {
 }
 
 // ---------- 加载阶段提示 / 屏幕常亮 ----------
-// 手机上加载模型要 70–90 s（启动 wasm、读权重、上传显卡、编译着色器），
+// 手机上加载模型要 70–120 s（启动 wasm、读权重、上传显卡、编译着色器），
 // 只写一句「加载中」会让人以为卡死。把引擎日志里的几个里程碑翻成中文，并带上已用秒数。
+// 按真实日志顺序排列（mmproj 加载时还会再打一遍 llama_model_loader/load_hparams，
+// 所以阶段只许前进、不许后退，否则会从「加载视觉编码器」倒回「读取模型权重」）。
 const LOAD_STAGES = [
-  [/warmup:/, '预热计算图（编译着色器）'],
-  [/reserve_compute_meta|sched_reserve|llama_kv_cache|llama_memory_recurrent/, '分配显存与计算图'],
-  [/clip_ctx|clip_model_loader/, '加载视觉编码器'],
-  [/load_tensors|WebGPU model buffer/, '上传权重到显卡'],
-  [/llama_model_loader|Loading model|load_hparams|llama_model_load/, '读取模型权重'],
   [/Calling wllamaStart|Loading "wllama\.wasm"/, '启动推理引擎'],
+  [/Loading model|llama_model_loader|load_hparams|llama_model_load/, '读取模型权重'],
+  [/load_tensors|WebGPU model buffer/, '上传权重到显卡'],
+  [/llama_kv_cache|llama_memory_recurrent|sched_reserve/, '分配显存与计算图'],
+  [/clip_ctx|clip_model_loader/, '加载视觉编码器'],
+  [/warmup:|reserve_compute_meta/, '预热计算图（编译着色器）'],
 ];
+let loadStageRank = -1;
 
 function paintLoadElapsed() {
   if (!loading || downloading || !loadStage) return;
@@ -230,14 +233,19 @@ function setLoadStage(stage) {
 
 function noteLoadStage(line) {
   if (!loading || downloading) return;
-  for (const [re, stage] of LOAD_STAGES) {
-    if (re.test(line)) { setLoadStage(stage); return; }
+  let rank = -1;
+  for (let i = 0; i < LOAD_STAGES.length; i++) {
+    if (LOAD_STAGES[i][0].test(line)) rank = i;
   }
+  if (rank < 0 || rank < loadStageRank) return;
+  loadStageRank = rank;
+  setLoadStage(LOAD_STAGES[rank][1]);
 }
 
 function startLoadTicker() {
   loadStartedAt = performance.now();
   loadStage = '';
+  loadStageRank = -1;
   clearInterval(loadTicker);
   loadTicker = setInterval(paintLoadElapsed, 1000);
 }
@@ -1150,6 +1158,8 @@ async function loadModel(src, wantGpu) {
       log_level: 2,
     };
     log('加载模型', { backend: gpu ? 'WebGPU' : 'CPU', ...options });
+    loadStageRank = -1;   // 重载（GPU 回退 / 首字自检降级）时阶段从头开始
+    setLoadStage('加载中');
     await model.loadModel(entry, options);
     backend = gpu ? 'gpu' : 'cpu';
   }
