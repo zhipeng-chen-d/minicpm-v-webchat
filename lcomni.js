@@ -1523,11 +1523,18 @@ document.addEventListener('click', e => {
   switch (a) {
     case 'toggle-nav': {
       const app = $('#app');
-      app.classList.toggle('nav-open');
       if (matchMedia('(max-width:820px)').matches) {
         // 手机上是抽屉，开合都走 nav-open
+        app.classList.toggle('nav-open');
       } else {
-        app.classList.toggle('nav-collapsed');
+        // 桌面端：收起 / 展开侧栏，收起后由顶栏按钮展开
+        const collapsed = app.classList.toggle('nav-collapsed');
+        app.classList.remove('nav-open');
+        const btn = $('#btnNavCompact');
+        if (btn) {
+          btn.setAttribute('aria-label', collapsed ? '展开侧栏' : '打开侧栏');
+          btn.setAttribute('title', collapsed ? '展开侧栏' : '对话列表');
+        }
       }
       break;
     }
