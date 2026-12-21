@@ -187,6 +187,9 @@ function setStatus(kind, text) {
   // 侧栏底部的模型状态跟着走
   const s = $('#engState');
   if (s) s.textContent = text;
+  // 加载阶段的 banner 副标题跟着状态走，不然下载结束后会一直停在最后的下载进度上
+  const bt = document.getElementById('bannerText');
+  if (bt && loading) bt.textContent = text;
 }
 
 // ---------- 对话 ----------
@@ -656,6 +659,10 @@ const sourceMatches = (m, src) => m.url === src.url && (m.mmprojUrl || '') === (
 // iPhone / iPad 上所有浏览器都是 WebKit，所以这类设备在下载前就拦住，免得白下 1.8 GB 再崩页。
 const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
   (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// 安卓（实测 Redmi K70E / Chrome 156 / Mali Valhall）WebGPU 能跑，但小批量明显更快：
+// 2048/256 首字 27.4 s、总 35.7 s；降到 1024/128 首字 9.9 s、总 16.0 s；再降到 64 反而
+// 更慢（首字 39.3 s）。所以安卓直接用 1024/128，既省显存又不必等首字自检超时重载。
+const IS_ANDROID = /Android/i.test(navigator.userAgent || '');
 let runtimeSupport = null;   // probeRuntime() 的结果，renderBanner / start 都会看它
 
 // 判断 WebGPU 能不能真正跑起 ggml 的着色器：
@@ -747,6 +754,8 @@ const GPU_LOCK = 'minicpm-v-gpu-model';
 // 首字自检阈值。?guardms=<n> 只是给回归测试用的口子（故意调低可以强制走降级分支），
 // 正常情况用默认 2.5 s。
 const GUARD_MS = Number(new URLSearchParams(location.search).get('guardms')) || 2500;
+// 桌面默认 2048/256；安卓默认 1024/128（见 IS_ANDROID 处实测数据）。?nb=/?nub= 可覆盖。
+const BATCH_DEFAULTS = IS_ANDROID ? { n_batch: 1024, n_ubatch: 128 } : { n_batch: 2048, n_ubatch: 256 };
 const urlParam = k => new URLSearchParams(location.search).get(k);
 let gpuLockHeld = false;
 let gpuLockRelease = null;
@@ -821,7 +830,8 @@ const RECHECK_MIN_GAP_MS = 60000;
 let lastRecheckAt = 0;
 
 function maybeRecheck(ttft, chars) {
-  if (!ready || backend !== 'gpu' || urlParam('guard') === '0') return;
+  // 安卓首字天然 10 s 左右，不能拿桌面阈值当「显卡被占」来复检（会白跑 20 s 推理并误报）
+  if (!ready || backend !== 'gpu' || IS_ANDROID || urlParam('guard') === '0') return;
   if (!ttft || chars > RECHECK_SHORT_CHARS || ttft < RECHECK_TTFT_MS) return;
   const now = Date.now();
   if (now - lastRecheckAt < RECHECK_MIN_GAP_MS) return;
@@ -1007,6 +1017,7 @@ async function loadModel(src, wantGpu) {
     entry = await downloadModelWithRetry(model, src);
     $('#obDl').hidden = true;
     lastProgress = null;
+    setStatus('busy', '加载中');
     $('#obHint').textContent = '模型下载完成，正在加载…';
   } else {
     log('使用已缓存模型', `${(cached.size / 1e6).toFixed(0)} MB`);
@@ -1031,8 +1042,8 @@ async function loadModel(src, wantGpu) {
     // 还有别的负载时的读数。取 256 的理由是显存：buffer 只要 244 MiB，而 1024 要 977 MiB。
     // 注意：测这组数必须用全新 profile，否则会读到上次运行残留的旧统计气泡（假数据）。
     // ?nb=/?nub= 只是给现场调参和回归测试留的口子。
-    n_batch: over.n_batch || Number(urlParam('nb')) || 2048,
-    n_ubatch: over.n_ubatch || Number(urlParam('nub')) || 256,
+    n_batch: over.n_batch || Number(urlParam('nb')) || BATCH_DEFAULTS.n_batch,
+    n_ubatch: over.n_ubatch || Number(urlParam('nub')) || BATCH_DEFAULTS.n_ubatch,
     // 混合架构（SSM + 每 4 层一个全注意力，如 Qwen3.5）的前缀复用靠 context checkpoint：
     // 复用要求「从最近一个 checkpoint 接着算」。但引擎默认 checkpoint_min_step = 8192，
     // 且淘汰规则是「与上一个存活 checkpoint 相距不足 min_step 就删」——短于 8192 token
@@ -1075,9 +1086,14 @@ async function loadModel(src, wantGpu) {
     releaseGpuLock();   // 已经退回 CPU，就不占着显卡了
   }
 
+  // 安卓已经默认用 1024/128，首字 9–10 s 是手机 GPU 的正常水平而不是显存吃紧：
+  // 再跑自检（两遍 ×10 s）并重载（约 100 s）只会白等，还会被误标成「显卡繁忙」。
+  if (IS_ANDROID && backend === 'gpu' && !urlParam('nb') && !urlParam('nub')) {
+    log('安卓默认配置', `n_batch ${BATCH_DEFAULTS.n_batch} / n_ubatch ${BATCH_DEFAULTS.n_ubatch}（首字更快、更省显存）`);
+  }
   // 首字自检：静默跑两遍最短的推理。第一遍含 shader 编译，不算数；第二遍
   // 首字超过 2.5 s 说明显存已经被顶满（健康时 0.2-0.4 s），自动降到 128 重载一次。
-  if (backend === 'gpu' && urlParam('guard') !== '0' && !urlParam('nb') && !urlParam('nub')) {
+  if (backend === 'gpu' && !IS_ANDROID && urlParam('guard') !== '0' && !urlParam('nb') && !urlParam('nub')) {
     try {
       let ms = await probeTtft();
       if (ms > GUARD_MS) {
