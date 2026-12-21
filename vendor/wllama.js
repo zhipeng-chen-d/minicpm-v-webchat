@@ -1344,6 +1344,12 @@ var isSupportWebGPU = () => {
 };
 var isSupportMem64 = () => {
   try {
+    // Safari 能构造出对象却把 address:"i64" 悄悄当成 i32 内存，
+    // 只靠构造函数会误判；直接校验一个带 i64 memory 的最小模块才靠得住
+    // (module (memory i64 0))
+    if (!WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 0]))) {
+      return false;
+    }
     new WebAssembly.Memory({
       address: "i64",
       initial: /* @__PURE__ */ BigInt("1")

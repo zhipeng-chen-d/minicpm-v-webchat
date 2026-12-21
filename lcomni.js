@@ -7,7 +7,7 @@
 // 本地开发时如果同目录有 /models/*.gguf，就直接用本地文件。
 // 带版本号是为了让 engine.js 也跟着更新：路径不变的话它会命中 HTTP 缓存，
 // 那样 wasm 的 b= 参数也就一起停在旧版本上。
-import { Wllama, ENGINE, ENGINE_LABEL, ENGINE_TITLE, ENGINE_NOTE, ENGINE_OTHER, wasmUrl, compatResources } from './engine.js?v=5';
+import { Wllama, ENGINE, ENGINE_LABEL, ENGINE_TITLE, ENGINE_NOTE, ENGINE_OTHER, wasmUrl, compatResources } from './engine.js?v=6';
 
 const asset = p => new URL(p, import.meta.url).href;
 const $ = s => document.querySelector(s);
