@@ -138,6 +138,12 @@ let model = null;
 let ready = false;
 let busy = false;
 let loading = false;
+let cacheProbing = true;   // 启动时探测设备/本地缓存期间，不先闪一句「模型还没加载」
+let downloading = false;   // 下载阶段有独立进度条，不要被加载阶段提示盖掉
+let loadStage = '';
+let loadStartedAt = 0;
+let loadTicker = 0;
+let wakeLock = null;
 let backend = 'cpu';
 let hasVision = false;
 let abortCtrl = null;
@@ -157,7 +163,7 @@ const imgStore = new Map();
 // 现场排查用：控制台里 __omni.state 看当前配置，__omni.probe() 复测一次首字
 window.__omni = {
   get state() {
-    return { ready, backend, tightMem, gpuLockHeld, gpuBusyHint, deviceLost, lastProbeMs };
+    return { ready, backend, tightMem, gpuLockHeld, gpuBusyHint, deviceLost, lastProbeMs, loadStage, wakeLock: !!wakeLock, cacheProbing };
   },
   probe: () => (ready && model ? probeTtft() : Promise.reject(new Error('模型还没加载'))),
   // 复检不方便等真出现显存压力，留两个钩子手动验：先 setTight(true) 再 recheck()
@@ -169,6 +175,7 @@ window.__omni = {
 function log(...args) {
   const line = args.map(a => (typeof a === 'string' ? a : safeJSON(a))).join(' ');
   logLines.push(line);
+  noteLoadStage(line);
   if (logLines.length > 400) logLines.splice(0, logLines.length - 400);
   // 页面上没有日志面板时会全部丢掉，排查时又需要 C++ 侧的输出（每次 decode 的 token 数之类），
   // 所以在 window 上留一份
@@ -191,6 +198,75 @@ function setStatus(kind, text) {
   const bt = document.getElementById('bannerText');
   if (bt && loading) bt.textContent = text;
 }
+
+// ---------- 加载阶段提示 / 屏幕常亮 ----------
+// 手机上加载模型要 70–90 s（启动 wasm、读权重、上传显卡、编译着色器），
+// 只写一句「加载中」会让人以为卡死。把引擎日志里的几个里程碑翻成中文，并带上已用秒数。
+const LOAD_STAGES = [
+  [/warmup:/, '预热计算图（编译着色器）'],
+  [/reserve_compute_meta|sched_reserve|llama_kv_cache|llama_memory_recurrent/, '分配显存与计算图'],
+  [/clip_ctx|clip_model_loader/, '加载视觉编码器'],
+  [/load_tensors|WebGPU model buffer/, '上传权重到显卡'],
+  [/llama_model_loader|Loading model|load_hparams|llama_model_load/, '读取模型权重'],
+  [/Calling wllamaStart|Loading "wllama\.wasm"/, '启动推理引擎'],
+];
+
+function paintLoadElapsed() {
+  if (!loading || downloading || !loadStage) return;
+  const sec = Math.max(0, Math.floor((performance.now() - loadStartedAt) / 1000));
+  const text = `${loadStage} · 已用 ${sec} 秒`;
+  const hint = document.getElementById('obHint');
+  if (hint) hint.textContent = `${text}…`;
+  const bt = document.getElementById('bannerText');
+  if (bt) bt.textContent = text;
+}
+
+function setLoadStage(stage) {
+  if (!loading || downloading || !stage || stage === loadStage) return;
+  loadStage = stage;
+  setStatus('busy', stage);
+  paintLoadElapsed();
+}
+
+function noteLoadStage(line) {
+  if (!loading || downloading) return;
+  for (const [re, stage] of LOAD_STAGES) {
+    if (re.test(line)) { setLoadStage(stage); return; }
+  }
+}
+
+function startLoadTicker() {
+  loadStartedAt = performance.now();
+  loadStage = '';
+  clearInterval(loadTicker);
+  loadTicker = setInterval(paintLoadElapsed, 1000);
+}
+
+function stopLoadTicker() {
+  clearInterval(loadTicker);
+  loadTicker = 0;
+  loadStage = '';
+}
+
+// 加载和生成时请求屏幕常亮：手机上加载要一分多钟，中途息屏会把页面挂起甚至中断。
+async function acquireWakeLock() {
+  if (!navigator.wakeLock || wakeLock || document.visibilityState !== 'visible') return;
+  try {
+    const wl = await navigator.wakeLock.request('screen');
+    wakeLock = wl;
+    wl.addEventListener('release', () => { if (wakeLock === wl) wakeLock = null; });
+  } catch { /* 不支持或被拒绝就算了，不影响功能 */ }
+}
+
+async function releaseWakeLock() {
+  const wl = wakeLock;
+  wakeLock = null;
+  try { await wl?.release(); } catch { /* ignore */ }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && (loading || busy)) acquireWakeLock();
+});
 
 // ---------- 对话 ----------
 let convs = [];
@@ -511,10 +587,14 @@ function renderBanner() {
   } else if (loading) {
     html = `${icon('download')}<span class="txt"><b>正在加载模型</b> <span id="bannerText">准备中…</span><div class="dl-bar"><i id="bannerBar" style="width:0%"></i></div></span>`;
   } else if (!ready) {
-    bad = true;
     if (runtimeSupport?.blocked) {
+      bad = true;
       html = `${icon('alert')}<span class="txt"><b>当前设备暂不支持</b> <span>${esc(runtimeSupport.banner)}</span></span>`;
+    } else if (cacheProbing) {
+      // 缓存探测只要一两秒；探测完自然会出现「加载模型」按钮或直接进对话，别先报红
+      html = `${icon('shield')}<span class="txt"><b>正在检查本地缓存…</b> <span>马上就好。</span></span>`;
     } else {
+      bad = true;
       const txt = gpuBusyHint
         ? `<b>显卡被另一个窗口占用</b> <span>同一块显卡同时跑两份模型会明显变慢，关掉那个窗口再点这里。</span>`
         : `<b>模型还没加载</b> <span>加载之后才能发送。你写的内容会留在这里。</span>`;
@@ -929,6 +1009,8 @@ async function start() {
   if (runtimeSupport?.blocked) { toast(runtimeSupport.banner); return; }
   if (deviceLost) { toast('显卡设备已丢失，刷新页面后才能重新加载'); return; }
   loading = true;
+  startLoadTicker();
+  acquireWakeLock();
   gpuBusyHint = false;
   clearInterval(gpuBusyPoll);
   if (model) { try { await model.exit(); } catch { } model = null; }
@@ -960,6 +1042,9 @@ async function start() {
     $('#gate').hidden = true;
   } catch (e) {
     loading = false;
+    downloading = false;
+    stopLoadTicker();
+    releaseWakeLock();
     const occupied = e?.code === 'GPU_BUSY';
     gpuBusyHint = occupied;
     cta.disabled = false;
@@ -997,7 +1082,7 @@ async function probeTtft() {
 
 async function loadModel(src, wantGpu) {
   $('#obHint').textContent = '准备推理引擎…';
-  setStatus('busy', '加载中');
+  setLoadStage('加载中');
   log('推理引擎', ENGINE_LABEL);
   model = new Wllama({ default: wasmUrl }, { logger: { log, debug: log, warn: log, error: log } });
   model.setCompat(compatResources);
@@ -1011,13 +1096,15 @@ async function loadModel(src, wantGpu) {
   let entry = cached;
   if (entry && entry.size < 0) entry = null;
   if (!entry) {
+    downloading = true;
     $('#obDl').hidden = false;
     setStatus('busy', '下载模型中');
     $('#obHint').textContent = '正在下载模型（只需一次）…';
     entry = await downloadModelWithRetry(model, src);
+    downloading = false;
     $('#obDl').hidden = true;
     lastProgress = null;
-    setStatus('busy', '加载中');
+    setLoadStage('加载中');
     $('#obHint').textContent = '模型下载完成，正在加载…';
   } else {
     log('使用已缓存模型', `${(cached.size / 1e6).toFixed(0)} MB`);
@@ -1079,7 +1166,7 @@ async function loadModel(src, wantGpu) {
   } catch (e) {
     log('加载失败', String(e.message || e));
     if (!wantGpu) throw e;
-    setStatus('busy', '回退到 CPU');
+    setLoadStage('回退到 CPU');
     $('#obHint').textContent = 'GPU 加载失败，改用 CPU 重试…';
     try { await model.exit(); } catch { }
     await attempt(false);
@@ -1098,7 +1185,7 @@ async function loadModel(src, wantGpu) {
       let ms = await probeTtft();
       if (ms > GUARD_MS) {
         log('首字自检偏慢', `${(ms / 1000).toFixed(2)} s，降到 ubatch 128 重载`);
-        setStatus('busy', '显卡繁忙，重载中');
+        setLoadStage('显卡繁忙，重载中');
         $('#obHint').textContent = '显卡繁忙，换更省内存的配置重载…';
         try { await model.exit(); } catch { }
         await attempt(true, { n_batch: 1024, n_ubatch: 128 });
@@ -1121,6 +1208,8 @@ async function loadModel(src, wantGpu) {
 
   ready = true;
   loading = false;
+  stopLoadTicker();
+  releaseWakeLock();
   gpuBusyHint = false;
   clearInterval(gpuBusyPoll);
   setIdleStatus();
@@ -1213,6 +1302,7 @@ async function send() {
   scrollToEnd(true); // 刚发出去的内容一定要看到
 
   busy = true;
+  acquireWakeLock();
   syncComposer();
   setStatus('busy', '思考中');
 
@@ -1309,6 +1399,7 @@ async function send() {
   } finally {
     abortCtrl = null;
     busy = false;
+    if (!loading) releaseWakeLock();
     persistConvs();
     renderAll();
     scrollToEnd();
@@ -1567,9 +1658,13 @@ async function unloadModel() {
   model = null;
   ready = false;
   busy = false;
+  loading = false;
+  downloading = false;
   hasVision = false;
   backend = 'cpu';
   tightMem = false;
+  stopLoadTicker();
+  releaseWakeLock();
   releaseGpuLock();
   lastProgress = null;
   const dl = $('#obDl');
@@ -1592,9 +1687,13 @@ function markDeviceLost(reason) {
   model = null;
   ready = false;
   busy = false;
+  loading = false;
+  downloading = false;
   hasVision = false;
   backend = 'cpu';
   tightMem = false;
+  stopLoadTicker();
+  releaseWakeLock();
   releaseGpuLock();
   setStatus('error', '显卡设备已丢失');
   renderBanner();
@@ -1780,6 +1879,9 @@ document.addEventListener('keydown', e => {
     if (list.length) cachedMb = list.reduce((n, m) => n + Math.max(0, m.size), 0) / 1e6;
   } catch { /* ignore */ }
 
+  // 探测结束：首屏默认文案（「正在检查本地缓存…」）可以换成真实状态了
+  cacheProbing = false;
+
   if (rt.blocked) {
     // 跑不了的设备（iPhone / iPad）：拦在「开始使用」之前，不触发下载；就算之前已经缓存过权重也不让点加载
     $('#obDevice').textContent = `当前设备暂不支持：${rt.detail}`;
@@ -1799,6 +1901,7 @@ document.addEventListener('keydown', e => {
     $('#obDevice').textContent = rt.gpu === 'ok'
       ? `显卡：${rt.gpuName} · 会用 WebGPU`
       : `没有可用的 WebGPU（${reason}）· 用 CPU 兜底`;
+    $('#btnStart').disabled = false;
 
     if (cachedMb) {
       $('#btnStart').textContent = `开始使用（已缓存 ${cachedMb.toFixed(0)} MB）`;
@@ -1806,6 +1909,9 @@ document.addEventListener('keydown', e => {
       // 已经缓存过，就不必看首屏，直接进对话
       $('#gate').hidden = true;
       setStatus('warn', '点这里加载');
+      renderBanner();
+    } else {
+      $('#obHint').textContent = '首次需要下载约 1.6 GB 模型，之后打开几乎瞬间可用。建议用 Chrome / Edge。';
       renderBanner();
     }
 
